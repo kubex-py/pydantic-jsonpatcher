@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `JsonPatch.apply()` applies a patch to a JSON document or a Pydantic model and returns a
+  patched copy. It is all-or-nothing: the document passed in is never changed. A model is
+  patched in its JSON form and the result validated as its class; `model_fields_set` is kept,
+  and frozen fields and models can't be changed. A failing operation raises `JsonPatchError`,
+  or its subclass `JsonPatchTestFailedError` when a `test` finds a different value. A model
+  that doesn't survive its JSON form raises `JsonPatchRoundTripError`.
 - Python 3.15, and free-threaded 3.14 and 3.15, are supported and tested. CI also tests
   pydantic 2.0, the declared minimum, and the latest pydantic 2.
 

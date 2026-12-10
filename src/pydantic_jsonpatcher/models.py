@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Annotated, Any, ClassVar, Literal, Union
+from typing import Annotated, Any, ClassVar, Literal, TypeVar, Union, overload
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel, model_validator
 from pydantic_jsonpointer import JsonPointer
 
+from .changes import AppliedOperation
 from .constants import HTTP_CONTENT_TYPE_HEADER
+
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
 
 
 class Operation(str, Enum):
@@ -163,6 +166,78 @@ class JsonPatch(RootModel[list[JsonPatchOperation]]):
         """Append a `test` operation and return this patch."""
         self.root.append(JsonPatchTest(path=path, value=value))
         return self
+
+    @overload
+    def apply(self, document: _ModelT) -> _ModelT: ...
+
+    @overload
+    def apply(self, document: Any) -> Any: ...
+
+    def apply(self, document: Any) -> Any:
+        """Return a copy of `document` with the operations applied, in order.
+
+        `document` itself is never changed. If an operation fails, including a `test`,
+        no later operation runs and the error is raised.
+
+        Args:
+            document: A JSON document (dicts, lists and scalars), or a Pydantic model.
+                A model is patched in its JSON form, `model_dump(mode="json",
+                by_alias=True)`, so its fields are addressed by their serialization
+                alias. JSON objects given as values use the validation aliases.
+
+        Returns:
+            The patched copy. For a model, the patched JSON validated as its class,
+            with the `model_fields_set` of the document plus the fields the patch
+            changed. For other documents JSON, and an operation on the path `""` can
+            change the type.
+
+        Raises:
+            JsonPatchError: An operation can't be applied, for example because its
+                path doesn't exist, or it changes a location under a frozen model or
+                field, or adds a member the model would drop.
+                `JsonPatchTestFailedError` when a `test` finds a different value.
+            JsonPatchValidationError: The result isn't valid for the model. The
+                `pydantic.ValidationError` is its `__cause__`.
+            JsonPatchRoundTripError: Validating the JSON form of the model doesn't
+                give it back, so the patch would change what it didn't touch.
+
+        The `applied` of `JsonPatchError` and `JsonPatchValidationError` is `None`:
+        `apply` doesn't record the operations. `apply_with_changes` does.
+        """
+        from ._apply import apply_operations  # imports this module
+
+        return apply_operations(self.root, document)
+
+    @overload
+    def apply_with_changes(
+        self, document: _ModelT
+    ) -> tuple[_ModelT, list[AppliedOperation]]: ...
+
+    @overload
+    def apply_with_changes(
+        self, document: Any
+    ) -> tuple[Any, list[AppliedOperation]]: ...
+
+    def apply_with_changes(self, document: Any) -> tuple[Any, list[AppliedOperation]]:
+        """Like `apply`, and also return what each operation changed.
+
+        Returns:
+            The patched copy, as `apply` returns it, and an `AppliedOperation` for
+            each operation, in order, with the values at its `path` before and after
+            it, in JSON form.
+
+        Raises:
+            JsonPatchError: As `apply`. Its `applied` holds the operations before the
+                one that failed. They were applied to a working copy only; the
+                document passed in is unchanged.
+            JsonPatchValidationError: As `apply`. Its `applied` holds every
+                operation.
+            JsonPatchRoundTripError: As `apply`, before any operation runs.
+        """
+        from ._apply import apply_operations  # imports this module
+
+        changes: list[AppliedOperation] = []
+        return apply_operations(self.root, document, changes), changes
 
     def serialize(self) -> str:
         """Return the patch as a JSON string, with `from` members spelled `from`."""
