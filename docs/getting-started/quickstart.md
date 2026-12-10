@@ -128,6 +128,8 @@ except JsonPatchError as error:
     error.index, error.operation  # any other operation that can't be applied
 ```
 
+For a model, `JsonPatchValidationError` is raised when the patched result isn't valid; the `pydantic.ValidationError` is its `__cause__`. `JsonPatchError` and `JsonPatchValidationError` share the base `JsonPatchApplyError`.
+
 A model gives an instance of the same class. Its fields are addressed by their serialization alias, like in `model_dump(by_alias=True)`:
 
 ```python
@@ -149,7 +151,7 @@ pod.containers  # [Container(name='app')]
 
 A model is patched in its JSON form. `apply()` dumps it with `model_dump(mode="json", by_alias=True)`, applies the operations to that JSON, and validates the result as the model's class. So:
 
-- the whole result is validated, with all of its validators, and `pydantic.ValidationError` is raised when it isn't valid. JSON objects in the patch use the validation aliases.
+- the whole result is validated, with all of its validators, and `JsonPatchValidationError` is raised when it isn't valid. JSON objects in the patch use the validation aliases.
 - `test` compares the JSON the model dumps, and `copy` and `move` carry JSON
 - `remove` of a field gives it its default, or fails validation when it has none
 - `model_fields_set` of the result is that of the document, plus the fields the patch changed, at any depth. Models given as values in the patch keep theirs.
@@ -159,3 +161,40 @@ A model is patched in its JSON form. `apply()` dumps it with `model_dump(mode="j
 - a model has to survive its JSON form: validating what it dumps must give it back. If it doesn't, for example because of a `SecretStr`, a field with `exclude=True` or only a `serialization_alias`, a model in an `Any` field, or a model in a union whose JSON fits an earlier member, `JsonPatchRoundTripError` is raised before any operation runs.
 
 Documents that aren't models are plain JSON: a dict or list that holds models gives their JSON form, not the models.
+
+## What each operation changed
+
+`apply_with_changes()` returns the patched copy and, for each operation, the values at its `path` before and after it, for an audit log for example:
+
+```python
+from pydantic_jsonpatcher import ABSENT
+
+result, changes = (
+    JsonPatch()
+    .replace("/spec/replicas", 3)
+    .add("/spec/paused", True)
+    .apply_with_changes(document)
+)
+for change in changes:
+    change.index, change.operation.op, change.operation.path
+    change.old_value, change.new_value  # 1, 3; then ABSENT, True
+```
+
+`ABSENT` stands for "nothing there", since `None` is JSON `null`. The values are deep copies in the JSON form the patch is applied to (a model by serialization alias), and they describe the operations on that JSON, before validation:
+
+- `new_value` is what the operation wrote. A validator can still change it: `"3"` written to an `int` field is `"3"` here and `3` in the result.
+- `ABSENT` after a `remove` means the patch removed it. A removed model field has its default in the result.
+- `add`, `move` and `copy` give `ABSENT` as `old_value` when they insert into an array or add a new member. A `move` whose `path` is a prefix of its `from` gives the value at `path` before the operation.
+
+It is all-or-nothing like `apply()`, and the errors carry the operations that succeeded before the failure, in `applied`:
+
+```python
+from pydantic_jsonpatcher import JsonPatchApplyError
+
+try:
+    JsonPatch().replace("/spec/replicas", 3).remove("/missing").apply_with_changes(document)
+except JsonPatchApplyError as error:
+    error.applied  # [AppliedOperation(index=0, ...)]
+```
+
+These operations were applied to a working copy only, and the document passed in is unchanged. For a `JsonPatchError` they are the operations before `error.index`; for a `JsonPatchValidationError`, all of them. `apply()` doesn't record changes, so its errors have `applied=None`. `JsonPatchRoundTripError` is raised before any operation runs, and has no `applied`.

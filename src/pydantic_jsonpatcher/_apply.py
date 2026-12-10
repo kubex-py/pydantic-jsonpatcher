@@ -24,7 +24,7 @@ from collections.abc import Sequence
 from enum import Enum
 from typing import Annotated, Any, Literal, assert_never
 
-from pydantic import BaseModel, Field, RootModel, TypeAdapter
+from pydantic import BaseModel, Field, RootModel, TypeAdapter, ValidationError
 from pydantic_core import to_jsonable_python
 from pydantic_jsonpointer import (
     BySerializationAlias,
@@ -35,7 +35,13 @@ from pydantic_jsonpointer import (
     resolve,
 )
 
-from .errors import JsonPatchError, JsonPatchRoundTripError, JsonPatchTestFailedError
+from .changes import ABSENT, AppliedOperation
+from .errors import (
+    JsonPatchError,
+    JsonPatchRoundTripError,
+    JsonPatchTestFailedError,
+    JsonPatchValidationError,
+)
 from .models import (
     JsonPatchAdd,
     JsonPatchCopy,
@@ -49,8 +55,16 @@ from .models import (
 _ALIASES = BySerializationAlias()
 
 
-def apply_operations(operations: Sequence[JsonPatchOperation], document: Any) -> Any:
-    """Return a patched copy of `document`."""
+def apply_operations(
+    operations: Sequence[JsonPatchOperation],
+    document: Any,
+    changes: list[AppliedOperation] | None = None,
+) -> Any:
+    """Return a patched copy of `document`.
+
+    With `changes`, append an `AppliedOperation` to it for each operation applied.
+    Errors carry it as `applied`.
+    """
     model_type = type(document) if isinstance(document, BaseModel) else None
     if model_type is None:
         doc = to_jsonable_python(document, by_alias=True)
@@ -67,14 +81,26 @@ def apply_operations(operations: Sequence[JsonPatchOperation], document: Any) ->
             if model_type is not None:
                 _check_writable(doc, model_type, operation)
                 _mark_set(doc, operation)
-            doc = _apply(doc, operation)
+            if changes is None:
+                doc = _apply(doc, operation)
+            else:
+                old_value = _old_value(doc, operation)
+                doc = _apply(doc, operation)
+                new_value = _new_value(doc, operation)
+                changes.append(AppliedOperation(index, operation, old_value, new_value))
         except _TestFailedError as exc:
-            raise JsonPatchTestFailedError(str(exc), index, operation) from None
+            raise JsonPatchTestFailedError(
+                str(exc), index, operation, changes
+            ) from None
         except (PointerError, ValueError) as exc:
-            raise JsonPatchError(str(exc), index, operation) from exc
+            raise JsonPatchError(str(exc), index, operation, changes) from exc
     if model_type is None:
         return doc
-    result = model_type.model_validate(doc)
+    try:
+        result = model_type.model_validate(doc)
+    except ValidationError as exc:
+        msg = f"the patched document isn't a valid {model_type.__name__}: {exc}"
+        raise JsonPatchValidationError(msg, changes) from exc
     _restore(result, doc)
     return result
 
@@ -141,6 +167,55 @@ def _json_equal(a: Any, b: Any) -> bool:
             return len(a) == len(b) and all(map(_json_equal, a, b))
         case _:
             return bool(a == b)
+
+
+# --- Changes ----------------------------------------------------------------------
+
+
+def _old_value(doc: Any, op: JsonPatchOperation) -> Any:
+    """The value at the path of `op` before it, as `AppliedOperation` reports it."""
+    tokens = op.path.tokens
+    if isinstance(op, (JsonPatchRemove, JsonPatchReplace, JsonPatchTest)) or (
+        isinstance(op, JsonPatchMove) and op.from_.tokens == tokens
+    ):
+        return _plain(_at(doc, tokens))  # `_MISSING` if the operation fails
+    if not tokens:
+        return _plain(doc)
+    parent = _at(doc, tokens[:-1])
+    if isinstance(parent, dict):
+        return _plain(parent.get(tokens[-1], ABSENT))
+    return ABSENT  # inserted into an array, or the operation fails
+
+
+def _new_value(doc: Any, op: JsonPatchOperation) -> Any:
+    """The value at the path of `op`, which succeeded, after it."""
+    if isinstance(op, JsonPatchRemove):
+        return ABSENT
+    tokens = op.path.tokens
+    if not tokens:
+        return _plain(doc)
+    parent = _at(doc, tokens[:-1])
+    if isinstance(parent, list) and tokens[-1] == "-":
+        return _plain(parent[-1])
+    return _plain(_child(parent, tokens[-1]))
+
+
+def _at(doc: Any, tokens: tuple[str, ...]) -> Any:
+    node = doc
+    for token in tokens:
+        node = _child(node, token)
+        if node is _MISSING:
+            break
+    return node
+
+
+def _plain(value: Any) -> Any:
+    """A copy of JSON, without the tags."""
+    if isinstance(value, dict):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_plain(item) for item in value]
+    return value
 
 
 def _dump(model: BaseModel) -> Any:

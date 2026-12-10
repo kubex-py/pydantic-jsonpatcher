@@ -1,5 +1,12 @@
+from .changes import ABSENT, AppliedOperation
 from .constants import HTTP_CONTENT_TYPE_HEADER
-from .errors import JsonPatchError, JsonPatchRoundTripError, JsonPatchTestFailedError
+from .errors import (
+    JsonPatchApplyError,
+    JsonPatchError,
+    JsonPatchRoundTripError,
+    JsonPatchTestFailedError,
+    JsonPatchValidationError,
+)
 from .models import (
     JsonPatch,
     JsonPatchAdd,
@@ -13,9 +20,12 @@ from .models import (
 )
 
 __all__ = [
+    "ABSENT",
+    "AppliedOperation",
     "HTTP_CONTENT_TYPE_HEADER",
     "JsonPatch",
     "JsonPatchAdd",
+    "JsonPatchApplyError",
     "JsonPatchCopy",
     "JsonPatchError",
     "JsonPatchMove",
@@ -25,5 +35,6 @@ __all__ = [
     "JsonPatchRoundTripError",
     "JsonPatchTest",
     "JsonPatchTestFailedError",
+    "JsonPatchValidationError",
     "Operation",
 ]

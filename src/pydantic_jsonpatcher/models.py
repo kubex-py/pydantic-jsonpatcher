@@ -8,6 +8,7 @@ from typing import Annotated, Any, ClassVar, Literal, TypeVar, Union, overload
 from pydantic import BaseModel, ConfigDict, Field, RootModel, model_validator
 from pydantic_jsonpointer import JsonPointer
 
+from .changes import AppliedOperation
 from .constants import HTTP_CONTENT_TYPE_HEADER
 
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
@@ -195,13 +196,48 @@ class JsonPatch(RootModel[list[JsonPatchOperation]]):
                 path doesn't exist, or it changes a location under a frozen model or
                 field, or adds a member the model would drop.
                 `JsonPatchTestFailedError` when a `test` finds a different value.
+            JsonPatchValidationError: The result isn't valid for the model. The
+                `pydantic.ValidationError` is its `__cause__`.
             JsonPatchRoundTripError: Validating the JSON form of the model doesn't
                 give it back, so the patch would change what it didn't touch.
-            pydantic.ValidationError: The result isn't valid for the model.
+
+        The `applied` of `JsonPatchError` and `JsonPatchValidationError` is `None`:
+        `apply` doesn't record the operations. `apply_with_changes` does.
         """
         from ._apply import apply_operations  # imports this module
 
         return apply_operations(self.root, document)
+
+    @overload
+    def apply_with_changes(
+        self, document: _ModelT
+    ) -> tuple[_ModelT, list[AppliedOperation]]: ...
+
+    @overload
+    def apply_with_changes(
+        self, document: Any
+    ) -> tuple[Any, list[AppliedOperation]]: ...
+
+    def apply_with_changes(self, document: Any) -> tuple[Any, list[AppliedOperation]]:
+        """Like `apply`, and also return what each operation changed.
+
+        Returns:
+            The patched copy, as `apply` returns it, and an `AppliedOperation` for
+            each operation, in order, with the values at its `path` before and after
+            it, in JSON form.
+
+        Raises:
+            JsonPatchError: As `apply`. Its `applied` holds the operations before the
+                one that failed. They were applied to a working copy only; the
+                document passed in is unchanged.
+            JsonPatchValidationError: As `apply`. Its `applied` holds every
+                operation.
+            JsonPatchRoundTripError: As `apply`, before any operation runs.
+        """
+        from ._apply import apply_operations  # imports this module
+
+        changes: list[AppliedOperation] = []
+        return apply_operations(self.root, document, changes), changes
 
     def serialize(self) -> str:
         """Return the patch as a JSON string, with `from` members spelled `from`."""

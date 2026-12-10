@@ -12,11 +12,15 @@ from pydantic import (
     PrivateAttr,
     RootModel,
     SecretStr,
-    ValidationError,
     model_validator,
 )
 
-from pydantic_jsonpatcher import JsonPatch, JsonPatchError, JsonPatchRoundTripError
+from pydantic_jsonpatcher import (
+    JsonPatch,
+    JsonPatchError,
+    JsonPatchRoundTripError,
+    JsonPatchValidationError,
+)
 
 
 class Container(BaseModel):
@@ -48,7 +52,7 @@ def test_document_that_is_not_a_model_gives_json() -> None:
 
 def test_remove_gives_the_default_or_fails_validation() -> None:
     assert JsonPatch().remove("/replicas").apply(Spec(replicas=3)).replicas == 1
-    with pytest.raises(ValidationError):
+    with pytest.raises(JsonPatchValidationError):
         JsonPatch().remove("/name").apply(Pod(name="web"))
 
 

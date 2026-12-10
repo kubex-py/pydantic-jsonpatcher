@@ -15,7 +15,6 @@ from pydantic import (
     ConfigDict,
     Field,
     RootModel,
-    ValidationError,
     create_model,
     field_validator,
     model_validator,
@@ -27,6 +26,7 @@ from pydantic_jsonpatcher import (
     JsonPatch,
     JsonPatchError,
     JsonPatchTestFailedError,
+    JsonPatchValidationError,
 )
 
 
@@ -255,9 +255,9 @@ def test_model_fields_use_the_alias() -> None:
 
 def test_model_validation_error_leaves_the_document_unchanged() -> None:
     pod = Pod(name="web")
-    with pytest.raises(ValidationError):
+    with pytest.raises(JsonPatchValidationError):
         JsonPatch().replace("/spec/replicas", -1).apply(pod)
-    with pytest.raises(ValidationError):
+    with pytest.raises(JsonPatchValidationError):
         JsonPatch().add("/spec/containers/-", {"image": "x"}).apply(pod)
     assert pod == Pod(name="web")
 
@@ -277,11 +277,11 @@ def test_fields_changed_together_are_validated_together() -> None:
     assert result == Window(
         start=datetime(2026, 3, 1), end=datetime(2026, 3, 2), tags=["a", "b"]
     )
-    with pytest.raises(ValidationError, match="start is after end"):
+    with pytest.raises(JsonPatchValidationError, match="start is after end"):
         JsonPatch().replace("/start", "2026-03-01T00:00:00").apply(window)
     # An invalid field is reported before a model validator compares it.
     for start, end in (("x", "2026-03-02T00:00:00"), ("2026-03-01T00:00:00", "x")):
-        with pytest.raises(ValidationError):
+        with pytest.raises(JsonPatchValidationError):
             JsonPatch().replace("/start", start).replace("/end", end).apply(window)
 
 
@@ -341,14 +341,14 @@ class Arbitrary(BaseModel):
 @pytest.mark.parametrize(
     ("model", "value", "expected"),
     (
-        (Strict(), "3", ValidationError),
+        (Strict(), "3", JsonPatchValidationError),
         (Strict(), 3, 3),
         (Doubled(), 5, 10),
         (Encoded(), "YWJj", "abc"),
         (Minutes(), "5", 300),
-        (Tagged(), {"legs": 1}, ValidationError),
+        (Tagged(), {"legs": 1}, JsonPatchValidationError),
         (Tagged(), {"kind": "dog"}, Dog()),
-        (Arbitrary(), "x", ValidationError),
+        (Arbitrary(), "x", JsonPatchValidationError),
     ),
 )
 @pytest.mark.parametrize("with_other", (False, True))
@@ -360,8 +360,8 @@ def test_field_is_validated_once_as_by_its_model(
     if with_other:
         other = {Encoded: "YWJj", Arbitrary: None}.get(type(model), 1)
         patch.replace("/other", other)
-    if expected is ValidationError:
-        with pytest.raises(ValidationError):
+    if expected is JsonPatchValidationError:
+        with pytest.raises(JsonPatchValidationError):
             patch.apply(model)
     else:
         assert patch.apply(model).value == expected  # type: ignore[attr-defined]
@@ -555,7 +555,7 @@ def test_copy_of_a_changed_model_is_validated(target: str) -> None:
     )
     copied = result.children[1] if target[1] == "c" else result.by_name["b"]
     assert copied == result.children[0] == Node(name="a", count=5)
-    with pytest.raises(ValidationError):
+    with pytest.raises(JsonPatchValidationError):
         (
             JsonPatch()
             .replace("/children/0/count", -5)
@@ -568,7 +568,7 @@ def test_copy_of_a_changed_model_is_validated(target: str) -> None:
 def test_copy_of_a_changed_model_to_the_whole_document_is_validated() -> None:
     doc = Node(children=[Node(name="a")])
     patch = JsonPatch().replace("/children/0/count", "x").copy("", from_="/children/0")
-    with pytest.raises(ValidationError):
+    with pytest.raises(JsonPatchValidationError):
         patch.apply(doc)
 
 
@@ -668,7 +668,7 @@ def test_model_test_operation_compares_the_json_form() -> None:
 def test_model_replaced_as_a_whole_keeps_its_class() -> None:
     result = JsonPatch().replace("", {"name": "db"}).apply(Pod(name="web"))
     assert result == Pod(name="db")
-    with pytest.raises(ValidationError):
+    with pytest.raises(JsonPatchValidationError):
         JsonPatch().replace("", {}).apply(Pod(name="web"))
 
 
