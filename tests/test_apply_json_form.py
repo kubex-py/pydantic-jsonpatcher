@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import copy
 import datetime
 import decimal
 import sys
 from typing import Annotated, Any, Literal, Optional, Union
 
+import pydantic
 import pytest
 from pydantic import (
     BaseModel,
@@ -738,3 +740,182 @@ def test_values_of_subclasses_of_json_types_are_written(
     value: Any, expected: Any
 ) -> None:
     assert JsonPatch().add("/x", value).apply({}) == {"x": expected}
+
+
+# --- Discriminators after a change ----------------------------------------------------
+
+
+class FreeCat(BaseModel):
+    kind: Literal["cat"] = "cat"
+    name: int = 0
+
+
+class FrozenNameDog(BaseModel):
+    kind: Literal["dog"] = "dog"
+    name: int = Field(0, frozen=True)
+    bark: str = ""
+
+
+class FrozenNameCat(BaseModel):
+    kind: Literal["cat"] = "cat"
+    name: int = Field(0, frozen=True)
+
+
+class FreeDog(BaseModel):
+    kind: Literal["dog"] = "dog"
+    name: int = 0
+
+
+Pet = Annotated[Union[FreeCat, FrozenNameDog], Field(discriminator="kind")]
+OtherPet = Annotated[Union[FrozenNameCat, FreeDog], Field(discriminator="kind")]
+
+
+class PetRoot(RootModel[Pet]):
+    pass
+
+
+class OtherPetRoot(RootModel[OtherPet]):
+    pass
+
+
+class HoldsPetRoot(BaseModel):
+    r: PetRoot = PetRoot(FreeCat())
+
+
+@pytest.mark.parametrize(
+    ("document", "prefix"),
+    [(PetRoot(FreeCat()), ""), (HoldsPetRoot(), "/r")],
+    ids=["root", "nested"],
+)
+def test_a_changed_discriminator_of_a_root_model_decides_for_later_operations(
+    document: BaseModel, prefix: str
+) -> None:
+    switch = JsonPatch().replace(f"{prefix}/kind", "dog")
+    with pytest.raises(JsonPatchError, match="frozen"):
+        copy.deepcopy(switch).replace(f"{prefix}/name", 5).apply(document)
+    result = copy.deepcopy(switch).add(f"{prefix}/bark", "x").apply(document)
+    assert "bark" in result.model_dump_json()
+
+
+def test_a_changed_discriminator_of_a_root_model_frees_what_the_old_member_froze() -> (
+    None
+):
+    patch = JsonPatch().replace("/kind", "dog").replace("/name", 5)
+    assert patch.apply(OtherPetRoot(FrozenNameCat())).root == FreeDog(name=5)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 aliases")
+def test_a_discriminator_behind_a_type_alias_decides_for_later_operations() -> None:
+    namespace: dict[str, Any] = {
+        "Annotated": Annotated,
+        "Union": Union,
+        "Field": Field,
+        "FreeCat": FreeCat,
+        "FrozenNameDog": FrozenNameDog,
+    }
+    exec(  # noqa: S102
+        'type P = Annotated[Union[FreeCat, FrozenNameDog], Field(discriminator="kind")]',
+        namespace,
+    )
+
+    alias: Any = namespace["P"]
+    holds_alias: Any = pydantic.create_model("HoldsAlias", pet=(alias, FreeCat()))
+
+    with pytest.raises(JsonPatchError, match="frozen"):
+        JsonPatch().replace("/pet/kind", "dog").replace("/pet/name", 5).apply(
+            holds_alias()
+        )
+    result: Any = (
+        JsonPatch()
+        .replace("/pet/kind", "dog")
+        .add("/pet/bark", "x")
+        .apply(holds_alias())
+    )
+    assert result.pet == FrozenNameDog(bark="x")
+
+
+def test_a_callable_discriminator_decides_for_later_operations() -> None:
+    discriminator_class = getattr(pydantic, "Discriminator", None)
+    if discriminator_class is None:
+        pytest.skip("pydantic < 2.5 has no Discriminator")
+
+    def kind(value: Any) -> str:
+        return str(value["kind"] if isinstance(value, dict) else value.kind)
+
+    class HoldsCallable(BaseModel):
+        pet: Annotated[
+            Union[
+                Annotated[FreeCat, pydantic.Tag("cat")],
+                Annotated[FrozenNameDog, pydantic.Tag("dog")],
+            ],
+            discriminator_class(kind),
+        ] = FreeCat()
+
+    with pytest.raises(JsonPatchError, match="frozen"):
+        JsonPatch().replace("/pet/kind", "dog").replace("/pet/name", 5).apply(
+            HoldsCallable()
+        )
+    result = (
+        JsonPatch()
+        .replace("/pet/kind", "dog")
+        .add("/pet/bark", "x")
+        .apply(HoldsCallable())
+    )
+    assert result.pet == FrozenNameDog(bark="x")
+
+
+class FreeToy(BaseModel):
+    n: int = 0
+
+
+class FrozenToy(BaseModel):
+    n: int = Field(0, frozen=True)
+    bone: int = 0
+
+
+class CatWithToy(BaseModel):
+    kind: Literal["cat"] = "cat"
+    toy: FreeToy = FreeToy()
+
+
+class DogWithToy(BaseModel):
+    kind: Literal["dog"] = "dog"
+    toy: Union[FrozenToy, FreeToy, None] = FrozenToy()
+
+
+class ToyPetOwner(BaseModel):
+    pet: Annotated[Union[CatWithToy, DogWithToy], Field(discriminator="kind")] = (
+        CatWithToy()
+    )
+
+
+def test_models_in_a_model_whose_class_changed_are_checked_as_declared_there() -> None:
+    switch = JsonPatch().replace("/pet/kind", "dog")
+    with pytest.raises(JsonPatchError, match="frozen"):
+        copy.deepcopy(switch).replace("/pet/toy/n", 5).apply(ToyPetOwner())
+    result = copy.deepcopy(switch).add("/pet/toy/bone", 3).apply(ToyPetOwner())
+    assert result.pet.toy == FrozenToy(bone=3)
+
+
+@pytest.mark.parametrize("switch_first", [True, False], ids=["switch-first", "last"])
+def test_model_values_keep_their_class_in_a_model_whose_class_changed(
+    switch_first: bool,
+) -> None:
+    switch = JsonPatch().replace("/pet/kind", "dog")
+    value = JsonPatch().replace("/pet/toy", FreeToy(n=1))
+    patch = JsonPatch(
+        root=[*switch.root, *value.root]
+        if switch_first
+        else [*value.root, *switch.root]
+    )
+    with pytest.raises(JsonPatchValidationError, match="FreeToy"):
+        patch.apply(ToyPetOwner(pet=CatWithToy(toy=FreeToy(n=1))))
+
+
+class OptionalPair(BaseModel):
+    u: Optional[Union[Pair, Single]] = None
+
+
+def test_json_a_value_added_keeps_its_class_between_operations() -> None:
+    patch = JsonPatch().add("/u", {"x": 1, "y": 2}).remove("/u/y").add("/u/y", 3)
+    assert patch.apply(OptionalPair()).u == Pair(x=1, y=3)

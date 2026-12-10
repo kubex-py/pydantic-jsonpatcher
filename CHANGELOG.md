@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and frozen fields and models can't be changed. A failing operation raises `JsonPatchError`,
   or its subclass `JsonPatchTestFailedError` when a `test` finds a different value; a
   result that isn't valid for the model raises `JsonPatchValidationError` (the
-  `pydantic.ValidationError` is its `__cause__`). Both derive from `JsonPatchApplyError`. A
+  `pydantic.ValidationError` is its `__cause__`; without a cause when a model would
+  change its class). Both derive from `JsonPatchApplyError`. A
   model that doesn't survive its JSON form raises `JsonPatchRoundTripError` before any
   operation runs; a value of the patch that doesn't fails its operation with `JsonPatchError`.
 - `JsonPatch.apply_with_changes()` also returns an `AppliedOperation` for each operation, with

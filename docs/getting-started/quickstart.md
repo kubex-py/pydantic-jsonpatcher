@@ -128,7 +128,7 @@ except JsonPatchError as error:
     error.index, error.operation  # any other operation that can't be applied
 ```
 
-For a model, `JsonPatchValidationError` is raised when the patched result isn't valid; the `pydantic.ValidationError` is its `__cause__`. `JsonPatchError` and `JsonPatchValidationError` share the base `JsonPatchApplyError`.
+For a model, `JsonPatchValidationError` is raised when the patched result isn't valid; the `pydantic.ValidationError` is its `__cause__`. It is also raised, without a cause, when a model keeps its JSON but would change its class (see below). `JsonPatchError` and `JsonPatchValidationError` share the base `JsonPatchApplyError`.
 
 A model gives an instance of the same class. Its fields are addressed by their serialization alias, like in `model_dump(by_alias=True)`:
 
@@ -155,7 +155,7 @@ A model is patched in its JSON form. `apply()` dumps it as `model_dump(mode="jso
 - `test` compares the JSON the model dumps, and `copy` and `move` carry JSON
 - `remove` of a field gives it its default, or fails validation when it has none
 - `model_fields_set` of the result is that of the document, plus the fields the patch changed, at any depth. Models given as values in the patch keep theirs.
-- frozen fields and locations inside frozen models can't be changed, but a frozen model can be replaced as a whole. In a union, the class of the value counts: the class of the model in the document, also after earlier operations changed it (between operations its JSON can be incomplete), unless a changed discriminator names another member. For JSON the patch added, or that `copy` or `move` carried, it is the member its discriminator names, or the one pydantic validates it as when an operation first goes into it.
+- frozen fields and locations inside frozen models can't be changed, but a frozen model can be replaced as a whole. In a union, the class of the value counts: the class of the model in the document, also after earlier operations changed it (between operations its JSON can be incomplete), unless a changed discriminator names another member. For JSON the patch added, or that `copy` or `move` carried, it is the member its discriminator names, or the one pydantic validates it as when an operation first goes into it. Discriminators count also when they are callable, behind a type alias, or on the root of a `RootModel`, and when the class changes, the models in it are those declared in the new class.
 - a member that isn't a field can only be added with `extra="allow"`, and a field dumped under a `serialization_alias` that validation doesn't read can only be replaced as a whole
 - private attributes of the result have their defaults
 - a model has to survive its JSON form: validating what it dumps must give it back. If it doesn't, for example because of a `SecretStr`, a field with `exclude=True` or only a `serialization_alias`, a model in an `Any` field, or a model in a union whose JSON fits an earlier member, `JsonPatchRoundTripError` is raised before any operation runs.
