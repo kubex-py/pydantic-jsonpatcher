@@ -71,7 +71,8 @@ class JsonPatchValidationError(JsonPatchApplyError, ValueError):
 
     The `pydantic.ValidationError` is the `__cause__`. It is also raised without
     one when a model the patch didn't change, or a model value of the patch,
-    validates to another class: in a union whose JSON fits more than one member.
+    validates to another class than its own, whatever the declared type: in a
+    union whose JSON fits more than one member, or a same-shaped or base class.
     `applied`, when recorded, holds every operation of the patch.
     """
 

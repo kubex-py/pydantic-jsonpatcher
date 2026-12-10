@@ -24,7 +24,14 @@ from collections.abc import Sequence
 from enum import Enum
 from typing import Annotated, Any, Literal, assert_never
 
-from pydantic import BaseModel, Field, RootModel, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    Field,
+    PydanticSchemaGenerationError,
+    RootModel,
+    TypeAdapter,
+    ValidationError,
+)
 from pydantic_core import to_jsonable_python
 from pydantic_jsonpointer import (
     BySerializationAlias,
@@ -107,7 +114,7 @@ def apply_operations(
     except ValidationError as exc:
         msg = f"the patched document isn't a valid {model_type.__name__}: {exc}"
         raise JsonPatchValidationError(msg, changes) from exc
-    _restore(result, doc, changes)
+    _restore(result, doc, model_type, changes)
     return result
 
 
@@ -176,7 +183,9 @@ def _lost_in_json(value: Any, at: str) -> str | None:
     """Return the pointer of the first part of `value` that validating its JSON
     form doesn't give back, or `None`. Plain JSON is walked, anything else (a model,
     a `SecretStr`, a `datetime`) is validated as its own type."""
-    if value is None or type(value) in (str, int, bool):
+    if value is None or (isinstance(value, (str, int)) and not isinstance(value, Enum)):
+        return None  # subclasses too: their JSON is what they are
+    if type(value) is float and math.isfinite(value):
         return None
     if isinstance(value, dict):
         for key, item in value.items():
@@ -202,12 +211,15 @@ def _lost_in_json(value: Any, at: str) -> str | None:
         if isinstance(value, BaseModel):
             validated: Any = type(value).model_validate(dumped)
         else:
-            validated = _adapter(type(value)).validate_python(dumped)
+            validated = _value_adapter(type(value)).validate_python(dumped)
     except Exception:  # no JSON form, or one that isn't valid for its type
         return at
-    if isinstance(value, BaseModel) and validated == value:
-        return None
-    return _difference(value, validated, at)
+    if isinstance(value, BaseModel):
+        return None if validated == value else _difference(value, validated, at)
+    try:  # by value: a subclass (of `datetime`, say) validates to its base
+        return None if bool(validated == value) else at
+    except Exception:
+        return at
 
 
 def _json_equal(a: Any, b: Any) -> bool:
@@ -284,10 +296,15 @@ def _dump(model: BaseModel) -> Any:
 class _ModelJson(dict[str, Any]):
     """The JSON form of a model, with what the JSON can't tell."""
 
-    __slots__ = ("classes", "unset")
+    __slots__ = ("changed", "classes", "unset")
 
     classes: tuple[type[BaseModel], ...]
-    """Its class, and that of the RootModels around it, outermost first."""
+    """Its class, and that of the RootModels around it, outermost first. Empty for
+    JSON that `copy` or `move` carried: it is the class declared where it lands, found
+    when an operation first needs it."""
+    changed: bool
+    """Whether the patch changed it, or carried it: then validation decides its class,
+    and nothing in it is compared with its classes."""
     unset: set[str]
     """The members of the fields that weren't set, and the patch hasn't changed."""
 
@@ -295,9 +312,10 @@ class _ModelJson(dict[str, Any]):
 class _RootJson(list[Any]):
     """The JSON form of a RootModel of a list."""
 
-    __slots__ = ("classes",)
+    __slots__ = ("changed", "classes")
 
     classes: tuple[type[BaseModel], ...]
+    changed: bool
 
 
 def _tag(value: Any, dumped: Any, annotation: Any) -> Any:
@@ -335,10 +353,10 @@ def _tag(value: Any, dumped: Any, annotation: Any) -> Any:
                 result = [_tag(a, b, item_type) for a, b in zip(value, dumped)]
     if classes and isinstance(result, dict):
         result = _ModelJson(result)
-        result.classes, result.unset = tuple(classes), unset
+        result.classes, result.unset, result.changed = tuple(classes), unset, False
     elif classes and isinstance(result, list):
         result = _RootJson(result)
-        result.classes = tuple(classes)
+        result.classes, result.changed = tuple(classes), False
     return result
 
 
@@ -383,8 +401,8 @@ def _by_json_key(value: dict[Any, Any]) -> dict[Any, Any]:
 
 
 def _mark_set(doc: Any, op: JsonPatchOperation) -> None:
-    """Mark the fields an operation changes, at any depth, as set, and forget the
-    classes of the models around them."""
+    """Mark the fields an operation changes, at any depth, as set, and the models
+    around them as changed."""
     if isinstance(op, JsonPatchTest):
         return
     pointers = [op.path, op.from_] if isinstance(op, JsonPatchMove) else [op.path]
@@ -394,8 +412,10 @@ def _mark_set(doc: Any, op: JsonPatchOperation) -> None:
             if isinstance(node, _ModelJson):
                 node.unset.discard(token)
             if isinstance(node, (_ModelJson, _RootJson)):
-                # Its members change, so its class can: validation decides.
-                node.classes = ()
+                # Its members change, so its class can: validation decides. Its
+                # classes still guide later operations, as the JSON can be
+                # incomplete between them.
+                node.changed = True
             node = _child(node, token)
             if node is _MISSING:
                 break  # the operation fails, or adds it
@@ -405,7 +425,7 @@ def _forget_classes(value: Any) -> Any:
     """Forget the classes of the models in JSON that `copy` or `move` carry: at its
     new location the JSON is validated as what is declared there."""
     if isinstance(value, (_ModelJson, _RootJson)):
-        value.classes = ()
+        value.classes, value.changed = (), True
     if isinstance(value, dict):
         for item in value.values():
             _forget_classes(item)
@@ -432,44 +452,73 @@ def _child(node: Any, token: str) -> Any:
     return _MISSING
 
 
-def _restore(result: Any, node: Any, changes: list[AppliedOperation] | None) -> None:
-    """Check the classes of the validated models, and restore what wasn't set."""
+def _restore(
+    result: Any,
+    node: Any,
+    annotation: Any,
+    changes: list[AppliedOperation] | None,
+    check: bool = True,
+) -> None:
+    """Check the classes of the validated models, and restore what wasn't set.
+
+    Below a model whose class the patch changed (a discriminator, say), the fields
+    are those of another class, so the classes there aren't compared either.
+    """
     if isinstance(node, (_ModelJson, _RootJson)) and node.classes:
-        _check_classes(result, node.classes, changes)
+        if node.changed:
+            check = check and _classes(result, len(node.classes)) == node.classes
+        elif check:
+            _check_classes(result, node.classes, annotation, changes)
     while isinstance(result, RootModel):
+        annotation = type(result).model_fields["root"].annotation
         result = result.root
     if isinstance(result, BaseModel) and isinstance(node, dict):
         unset = node.unset if isinstance(node, _ModelJson) else ()
         is_set, values = result.__pydantic_fields_set__, result.__dict__
-        for name, token, _, holds_models in _plan(type(result)):
+        for name, token, field_annotation, holds_models in _plan(type(result)):
             if token in unset:
                 is_set.discard(name)
             if holds_models and token in node:
-                _restore(values.get(name), node[token], changes)
+                item = values.get(name)
+                _restore(item, node[token], field_annotation, changes, check)
     elif isinstance(result, dict) and isinstance(node, dict):
         by_key = _by_json_key(result)
+        item_annotation = _item_annotation(annotation, "")
         for key, item in node.items():
-            _restore(by_key.get(key), item, changes)
+            _restore(by_key.get(key), item, item_annotation, changes, check)
     elif isinstance(result, (list, tuple)) and isinstance(node, list):
-        for item, json_item in zip(result, node):
-            _restore(item, json_item, changes)
+        for i, (item, json_item) in enumerate(zip(result, node)):
+            item_annotation = _item_annotation(annotation, str(i))
+            _restore(item, json_item, item_annotation, changes, check)
+
+
+def _classes(result: Any, depth: int) -> tuple[type[Any], ...]:
+    """The class of `result`, and of what is in it as RootModels, to `depth`."""
+    classes: list[type[Any]] = [type(result)]
+    while isinstance(result, RootModel) and len(classes) < depth:
+        result = result.root
+        classes.append(type(result))
+    return tuple(classes)
 
 
 def _check_classes(
     result: Any,
     expected: tuple[type[BaseModel], ...],
+    annotation: Any,
     changes: list[AppliedOperation] | None,
 ) -> None:
     """Raise if a model the patch didn't change, or a model value of the patch,
-    validates to another class: in a union whose JSON fits more than one member.
-    Where the result isn't a model (an `Any` or `dict` field), its JSON is wanted."""
-    if not isinstance(result, BaseModel):
+    validates to another class than its own, whatever the declared type: a union
+    whose JSON fits more than one member, a same-shaped class, a base class.
+
+    Only where the declared type can't be a model at all (`Any`, a `dict`) is its
+    JSON what is wanted."""
+    if not isinstance(result, BaseModel) and not any(
+        _is_model(c) for c in _candidates(annotation)
+    ):
         return
-    classes: list[type[Any]] = [type(result)]
-    while isinstance(result, RootModel) and len(classes) < len(expected):
-        result = result.root
-        classes.append(type(result))
-    if tuple(classes) != expected:
+    classes = _classes(result, len(expected))
+    if classes != expected:
         was = " in ".join(c.__name__ for c in reversed(expected))
         got = " in ".join(c.__name__ for c in reversed(classes))
         msg = f"the JSON of a {was} in the patched document validates to a {got}"
@@ -544,17 +593,31 @@ def _accepts(cls: type[BaseModel], name: str, token: str) -> bool:
 def _classes_of(node: Any, annotation: Any) -> tuple[type[BaseModel], ...]:
     """Return the model classes the JSON at `node` is, outermost first, or none.
 
-    From its tag if it was a model. Else from the annotation: the discriminator of a
-    union, or the member pydantic validates it as now.
+    From its tag if it was a model: the JSON can be incomplete between operations,
+    so it is only overridden by a discriminator that names another member. Else
+    from the annotation: the discriminator of a union, or the member pydantic
+    validates it as now. That is remembered on JSON that `copy` or `move` carried.
     """
-    if isinstance(node, (_ModelJson, _RootJson)) and node.classes:
+    if isinstance(node, (_ModelJson, _RootJson)):
+        if not node.classes:
+            node.classes = _infer_classes(node, annotation)
+            return node.classes
+        if node.changed:
+            models = [c for c in _candidates(annotation) if _is_model(c)]
+            chosen = _by_discriminator(node, annotation, models)
+            if chosen is not None and chosen not in node.classes:
+                return _chain_of(node, chosen)
         return node.classes
+    return _infer_classes(node, annotation)
+
+
+def _infer_classes(node: Any, annotation: Any) -> tuple[type[BaseModel], ...]:
     candidates = _candidates(annotation)
     models = [c for c in candidates if _is_model(c)]
     if not models:
         return ()
     if len(candidates) == 1:
-        return _chain(models[0])
+        return _chain_of(node, models[0])
     chosen = _by_discriminator(node, annotation, models)
     if chosen is None:
         try:
@@ -567,7 +630,7 @@ def _classes_of(node: Any, annotation: Any) -> tuple[type[BaseModel], ...]:
             msg = "it isn't known which member of a union with a frozen model it is"
             raise ImmutableTargetError(msg)
         return ()
-    return _chain(chosen)
+    return _chain_of(node, chosen)
 
 
 def _by_discriminator(
@@ -592,15 +655,12 @@ def _by_discriminator(
     return None
 
 
-def _chain(cls: type[BaseModel]) -> tuple[type[BaseModel], ...]:
-    """The class, and the model in it if it is a RootModel of one."""
-    chain = [cls]
-    while issubclass(chain[-1], RootModel):
-        inner = _candidates(chain[-1].model_fields["root"].annotation)
-        if len(inner) != 1 or not _is_model(inner[0]):
-            break
-        chain.append(inner[0])
-    return tuple(chain)
+def _chain_of(node: Any, cls: type[BaseModel]) -> tuple[type[BaseModel], ...]:
+    """The class, and the model the JSON at `node` is in it if it is a RootModel of
+    one: of a union too, found as for a field."""
+    if not issubclass(cls, RootModel):
+        return (cls,)
+    return (cls, *_infer_classes(node, cls.model_fields["root"].annotation))
 
 
 def _has_frozen(cls: type[BaseModel]) -> bool:
@@ -733,6 +793,26 @@ def _candidate_may_hold(
     if isinstance(candidate, type) and issubclass(candidate, _LEAVES):
         return False, _NOTHING_CUT
     return True, _NOTHING_CUT  # a model, Any, a dataclass, a TypeVar: look inside
+
+
+_VALUE_ADAPTERS: dict[type[Any], TypeAdapter[Any]] = {}
+
+
+def _value_adapter(cls: type[Any]) -> TypeAdapter[Any]:
+    """The adapter of `cls`, or of its nearest base that pydantic has a schema for,
+    so that a subclass (of `datetime`, say) is validated as its base."""
+    adapter = _VALUE_ADAPTERS.get(cls)
+    if adapter is not None:
+        return adapter
+    for base in cls.__mro__[:-1]:  # not `object`
+        try:
+            adapter = TypeAdapter(base)
+        except PydanticSchemaGenerationError:
+            continue
+        _VALUE_ADAPTERS[cls] = adapter
+        return adapter
+    msg = f"pydantic can't validate a {cls.__name__}"
+    raise TypeError(msg)
 
 
 def _adapter(annotation: Any) -> TypeAdapter[Any]:

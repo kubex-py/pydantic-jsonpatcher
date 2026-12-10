@@ -540,3 +540,201 @@ def test_may_hold_models_does_not_depend_on_what_was_asked_first(
     monkeypatch.setattr(_apply, "_MAY_HOLD_MODELS", {})
     assert _apply._may_hold_models(inner)
     assert _apply._may_hold_models(alias)
+
+
+# --- Several operations on one model --------------------------------------------------
+
+
+class Named(BaseModel):
+    name: str
+    x: int = 0
+
+
+class FrozenFirst(BaseModel):
+    f: int = Field(0, frozen=True)
+    y: int = 0
+
+
+class Pair(BaseModel):
+    x: int
+    y: int
+
+
+class FrozenPair(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    z: int
+
+
+class Single(BaseModel):
+    x: int
+
+
+class NamedOrFrozen(BaseModel):
+    u: Union[Named, FrozenFirst]
+
+
+class PairOrFrozen(BaseModel):
+    u: Union[Pair, FrozenPair]
+
+
+class PairOrSingle(BaseModel):
+    u: Union[Pair, Single]
+
+
+@pytest.mark.parametrize(
+    ("document", "patch", "expected"),
+    [
+        (
+            NamedOrFrozen(u=Named(name="a")),
+            JsonPatch().remove("/u/name").add("/u/name", "b"),
+            Named(name="b"),
+        ),
+        (
+            PairOrFrozen(u=Pair(x=1, y=1)),
+            JsonPatch().remove("/u/y").add("/u/y", 2),
+            Pair(x=1, y=2),
+        ),
+        (
+            PairOrSingle(u=Pair(x=1, y=1)),
+            JsonPatch().remove("/u/y").add("/u/y", 3),
+            Pair(x=1, y=3),
+        ),
+        (
+            PairOrSingle(u=Pair(x=1, y=1)),
+            JsonPatch().remove("/u/y").copy("/u/y", from_="/u/x"),
+            Pair(x=1, y=1),
+        ),
+    ],
+    ids=["re-add", "re-add-frozen-member", "re-add-smaller-member", "copy-back"],
+)
+def test_a_model_keeps_its_class_between_operations(
+    document: BaseModel, patch: JsonPatch, expected: BaseModel
+) -> None:
+    assert patch.apply(document).u == expected  # type: ignore[attr-defined]
+
+
+class FrozenField(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    f: int = Field(0, frozen=True)
+    g: int = 0
+
+
+class Forbidding(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    a: int = 0
+
+
+class EitherRoot(RootModel[Union[Forbidding, FrozenField]]):
+    pass
+
+
+class HoldsRoot(BaseModel):
+    r: EitherRoot = EitherRoot(Forbidding())
+
+
+@pytest.mark.parametrize(
+    ("document", "patch"),
+    [
+        (EitherRoot(FrozenField()), JsonPatch().replace("/f", 9)),
+        (EitherRoot(FrozenField()), JsonPatch().replace("/g", 2).replace("/f", 9)),
+        (
+            HoldsRoot(r=EitherRoot(FrozenField())),
+            JsonPatch().replace("/r/g", 2).replace("/r/f", 9),
+        ),
+        (HoldsRoot(), JsonPatch().replace("/r", {"f": 1, "g": 1}).replace("/r/f", 9)),
+    ],
+    ids=["once", "after-a-write", "nested", "added-json"],
+)
+def test_frozen_field_of_a_root_model_of_a_union_is_not_changed(
+    document: BaseModel, patch: JsonPatch
+) -> None:
+    with pytest.raises(JsonPatchError, match="frozen"):
+        patch.apply(document)
+
+
+class CatToy(BaseModel):
+    n: int = 0
+
+
+class DogToy(BaseModel):
+    n: int = 0
+
+
+class ToyCat(BaseModel):
+    kind: Literal["cat"] = "cat"
+    toy: CatToy = CatToy()
+
+
+class ToyDog(BaseModel):
+    kind: Literal["dog"] = "dog"
+    toy: DogToy = DogToy()
+    licence: str = Field("", frozen=True)
+
+
+class ToyOwner(BaseModel):
+    pet: Annotated[Union[ToyCat, ToyDog], Field(discriminator="kind")] = ToyCat()
+
+
+def test_models_in_a_model_whose_class_changes_are_validated_as_declared() -> None:
+    result = JsonPatch().replace("/pet/kind", "dog").apply(ToyOwner())
+    assert result.pet == ToyDog()
+    assert type(result.pet.toy) is DogToy
+
+
+def test_a_changed_discriminator_decides_the_class_for_later_operations() -> None:
+    patch = JsonPatch().replace("/pet/kind", "dog").replace("/pet/licence", "x")
+    with pytest.raises(JsonPatchError, match="frozen"):
+        patch.apply(ToyOwner())
+
+
+class DictOrModel(BaseModel):
+    u: Union[dict[str, Any], Small, None] = None
+
+
+def test_a_model_value_that_validates_to_a_dict_is_rejected() -> None:
+    with pytest.raises(JsonPatchValidationError, match="Small"):
+        JsonPatch().replace("/u", Small(x=1)).apply(DictOrModel())
+    assert JsonPatch().replace("/u", {"x": 1}).apply(DictOrModel()).u == {"x": 1}
+
+
+def test_a_model_value_of_another_class_is_rejected() -> None:
+    with pytest.raises(JsonPatchValidationError, match="Small"):
+        JsonPatch().replace("/large", Small(x=1)).apply(TwoOfAKind())
+    assert JsonPatch().replace("/large", {"x": 1}).apply(TwoOfAKind()).large == Large(
+        x=1
+    )
+
+
+class MyStr(str):
+    pass
+
+
+class MyInt(int):
+    pass
+
+
+class MyDateTime(datetime.datetime):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (MyStr("x"), "x"),
+        ([MyStr("y")], ["y"]),
+        (MyInt(3), 3),
+        (2.5, 2.5),
+        (
+            MyDateTime(2026, 1, 2, tzinfo=datetime.timezone.utc),
+            "2026-01-02T00:00:00Z",
+        ),
+    ],
+    ids=["str", "in-a-list", "int", "float", "datetime"],
+)
+def test_values_of_subclasses_of_json_types_are_written(
+    value: Any, expected: Any
+) -> None:
+    assert JsonPatch().add("/x", value).apply({}) == {"x": expected}
