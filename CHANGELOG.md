@@ -13,8 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   patched copy. It is all-or-nothing: the document passed in is never changed. A model is
   patched in its JSON form and the result validated as its class; `model_fields_set` is kept,
   and frozen fields and models can't be changed. A failing operation raises `JsonPatchError`,
-  or its subclass `JsonPatchTestFailedError` when a `test` finds a different value. A model
-  that doesn't survive its JSON form raises `JsonPatchRoundTripError`.
+  or its subclass `JsonPatchTestFailedError` when a `test` finds a different value; a
+  result that isn't valid for the model raises `JsonPatchValidationError` (the
+  `pydantic.ValidationError` is its `__cause__`). Both derive from `JsonPatchApplyError`. A
+  model that doesn't survive its JSON form raises `JsonPatchRoundTripError` before any
+  operation runs; a value of the patch that doesn't fails its operation with `JsonPatchError`.
+- `JsonPatch.apply_with_changes()` also returns an `AppliedOperation` for each operation, with
+  the JSON values at its path before and after it (`ABSENT` where there is none). The errors
+  of a patch that fails carry the operations applied before the failure in `applied`.
 - Python 3.15, and free-threaded 3.14 and 3.15, are supported and tested. CI also tests
   pydantic 2.0, the declared minimum, and the latest pydantic 2.
 

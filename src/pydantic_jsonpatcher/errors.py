@@ -31,7 +31,9 @@ class JsonPatchApplyError(Exception):
 
 
 class JsonPatchError(JsonPatchApplyError):
-    """An operation of the patch could not be applied.
+    """An operation of the patch could not be applied: for example its path doesn't
+    exist, it changes a location under a frozen model or field, or its value doesn't
+    survive its JSON form (a model with a `SecretStr`, say).
 
     Attributes:
         index: The position of the operation in the patch.
@@ -67,8 +69,10 @@ class JsonPatchTestFailedError(JsonPatchError):
 class JsonPatchValidationError(JsonPatchApplyError, ValueError):
     """Every operation was applied, but the result isn't valid for the model.
 
-    The `pydantic.ValidationError` is the `__cause__`. `applied`, when recorded,
-    holds every operation of the patch.
+    The `pydantic.ValidationError` is the `__cause__`. It is also raised without
+    one when a model the patch didn't change, or a model value of the patch,
+    validates to another class: in a union whose JSON fits more than one member.
+    `applied`, when recorded, holds every operation of the patch.
     """
 
 

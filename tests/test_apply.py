@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import copy
-import functools
 import pickle
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Literal, Optional, Union
@@ -19,7 +18,6 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic.dataclasses import dataclass
 from pydantic_jsonpointer import PointerNotFoundError
 
 from pydantic_jsonpatcher import (
@@ -383,25 +381,6 @@ def test_field_validator_reads_fields_before_it() -> None:
     assert result == Range(low=8, high=9)
 
 
-class Counter(BaseModel):
-    count: int = 0
-
-    @model_validator(mode="after")
-    def _increment(self) -> Counter:
-        self.__dict__["count"] += 1
-        return self
-
-
-@dataclass
-class Point3:
-    x: int = 0
-
-    @model_validator(mode="after")
-    def _increment(self) -> Point3:
-        self.x += 1
-        return self
-
-
 def test_edit_of_an_item_and_then_of_the_list() -> None:
     class Windows(BaseModel):
         windows: list[Window] = []
@@ -581,16 +560,6 @@ def test_copy_of_a_changed_list_is_validated() -> None:
         .apply(doc)
     )
     assert result.children[1].children == [Node(), Node(name="b")]
-
-
-class Child(BaseModel):
-    name: str = ""
-    parent: Any = Field(default=None, exclude=True)
-    children: list[Child] = []
-
-    @functools.cached_property
-    def cached(self) -> Any:
-        return {"child": self}
 
 
 def test_test_operation_on_a_root_model() -> None:

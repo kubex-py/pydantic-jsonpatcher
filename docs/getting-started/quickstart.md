@@ -149,7 +149,7 @@ pod = JsonPatch().add("/containers/-", {"name": "app"}).apply(Pod())
 pod.containers  # [Container(name='app')]
 ```
 
-A model is patched in its JSON form. `apply()` dumps it with `model_dump(mode="json", by_alias=True)`, applies the operations to that JSON, and validates the result as the model's class. So:
+A model is patched in its JSON form. `apply()` dumps it as `model_dump(mode="json", by_alias=True)` would (with the model's serializer, so an override of `model_dump` doesn't count), applies the operations to that JSON, and validates the result as the model's class. So:
 
 - the whole result is validated, with all of its validators, and `JsonPatchValidationError` is raised when it isn't valid. JSON objects in the patch use the validation aliases.
 - `test` compares the JSON the model dumps, and `copy` and `move` carry JSON
@@ -159,6 +159,8 @@ A model is patched in its JSON form. `apply()` dumps it with `model_dump(mode="j
 - a member that isn't a field can only be added with `extra="allow"`, and a field dumped under a `serialization_alias` that validation doesn't read can only be replaced as a whole
 - private attributes of the result have their defaults
 - a model has to survive its JSON form: validating what it dumps must give it back. If it doesn't, for example because of a `SecretStr`, a field with `exclude=True` or only a `serialization_alias`, a model in an `Any` field, or a model in a union whose JSON fits an earlier member, `JsonPatchRoundTripError` is raised before any operation runs.
+- so does a value of the patch that isn't plain JSON (a model, a `SecretStr`, a `datetime`): if validating its JSON form as its type doesn't give it back, the operation fails with `JsonPatchError`.
+- a model the patch didn't change, or a model given as a value, keeps its class: if its JSON validates to another member of a union, `JsonPatchValidationError` is raised. A model the patch changes, or that `copy` or `move` carry, is validated as what its JSON is now, and as what is declared at its location: changing a discriminator changes the class.
 
 Documents that aren't models are plain JSON: a dict or list that holds models gives their JSON form, not the models.
 

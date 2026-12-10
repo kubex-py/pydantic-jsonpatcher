@@ -181,9 +181,12 @@ class JsonPatch(RootModel[list[JsonPatchOperation]]):
 
         Args:
             document: A JSON document (dicts, lists and scalars), or a Pydantic model.
-                A model is patched in its JSON form, `model_dump(mode="json",
-                by_alias=True)`, so its fields are addressed by their serialization
-                alias. JSON objects given as values use the validation aliases.
+                A model is patched in its JSON form, the JSON its serializer
+                produces in JSON mode by alias (what `model_dump(mode="json",
+                by_alias=True)` gives, unless the class overrides `model_dump`), so
+                its fields are addressed by their serialization alias. JSON objects
+                given as values use the validation aliases. A value that isn't plain
+                JSON (a model, a `SecretStr`) has to survive its JSON form too.
 
         Returns:
             The patched copy. For a model, the patched JSON validated as its class,
@@ -194,12 +197,16 @@ class JsonPatch(RootModel[list[JsonPatchOperation]]):
         Raises:
             JsonPatchError: An operation can't be applied, for example because its
                 path doesn't exist, or it changes a location under a frozen model or
-                field, or adds a member the model would drop.
+                field, or adds a member the model would drop, or its value doesn't
+                survive its JSON form.
                 `JsonPatchTestFailedError` when a `test` finds a different value.
             JsonPatchValidationError: The result isn't valid for the model. The
-                `pydantic.ValidationError` is its `__cause__`.
+                `pydantic.ValidationError` is its `__cause__`. Also when a model the
+                patch didn't change, or a model value of the patch, validates to
+                another class.
             JsonPatchRoundTripError: Validating the JSON form of the model doesn't
-                give it back, so the patch would change what it didn't touch.
+                give it back, so the patch would change what it didn't touch. It is
+                raised before any operation runs.
 
         The `applied` of `JsonPatchError` and `JsonPatchValidationError` is `None`:
         `apply` doesn't record the operations. `apply_with_changes` does.

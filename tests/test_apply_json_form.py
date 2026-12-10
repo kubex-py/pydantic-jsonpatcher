@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import datetime
+import decimal
+import sys
 from typing import Annotated, Any, Literal, Optional, Union
 
 import pytest
@@ -14,12 +17,14 @@ from pydantic import (
     SecretStr,
     model_validator,
 )
+from pydantic_core import to_jsonable_python
 
 from pydantic_jsonpatcher import (
     JsonPatch,
     JsonPatchError,
     JsonPatchRoundTripError,
     JsonPatchValidationError,
+    _apply,
 )
 
 
@@ -163,9 +168,11 @@ def test_field_that_is_dumped_under_a_name_validation_ignores_is_not_changed() -
     assert JsonPatch().replace("/a", {"name": "x"}).apply(Outer()).a.name == "x"
 
 
-def test_value_of_the_patch_that_does_not_survive_its_json_form_is_rejected() -> None:
-    with pytest.raises(JsonPatchRoundTripError, match="SameShapeB"):
-        JsonPatch().replace("/value", SameShapeB()).apply(SameShape())
+def test_model_value_that_validates_to_another_member_is_rejected() -> None:
+    with pytest.raises(JsonPatchValidationError, match="SameShapeB") as exc_info:
+        JsonPatch().replace("/value", SameShapeB()).apply_with_changes(SameShape())
+    assert exc_info.value.applied is not None
+    assert len(exc_info.value.applied) == 1
 
 
 # --- model_fields_set -------------------------------------------------------------
@@ -347,3 +354,189 @@ def test_member_that_validation_would_drop_is_rejected() -> None:
     assert JsonPatch().add("/undeclared", 1).apply(Open()).model_extra == {
         "undeclared": 1
     }
+
+
+# --- Values of the patch ------------------------------------------------------------
+
+
+class Holder(BaseModel):
+    value: Any = None
+    items: list[Any] = []
+
+
+class RequiredSerializedOnly(BaseModel):
+    x: int = Field(serialization_alias="X")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        Secret(password=SecretStr("hunter2")),
+        SecretStr("hunter2"),
+        SerializedOnly(name="n1"),
+        Excluded(hidden=1),
+        {"nested": [Secret(password=SecretStr("hunter2"))]},
+        (Excluded(hidden=1),),
+    ],
+    ids=["model", "bare", "serialization-alias", "excluded", "nested", "tuple"],
+)
+@pytest.mark.parametrize("document", [Holder(), {"value": None}], ids=["model", "json"])
+def test_value_of_the_patch_that_does_not_survive_its_json_form_is_rejected(
+    value: Any, document: Any
+) -> None:
+    patch = JsonPatch().replace("/value", 1).replace("/value", value)
+    with pytest.raises(JsonPatchError, match="doesn't survive its JSON form") as exc:
+        patch.apply_with_changes(document)
+    assert exc.value.index == 1
+    assert exc.value.applied is not None
+    assert [c.index for c in exc.value.applied] == [0]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        Container(name="a"),
+        Spec(labels={"a": "b"}),
+        [Container(name="a"), {"plain": 1}],
+        {"k": (1, "two", None, 3.5, True)},
+    ],
+    ids=["model", "nested-model", "list", "plain"],
+)
+def test_value_of_the_patch_that_survives_its_json_form_is_written(value: Any) -> None:
+    result = JsonPatch().replace("/value", value).apply(Holder())
+    assert result.value == to_jsonable_python(value, by_alias=True)
+
+
+def test_values_of_other_types_are_written_in_json_form() -> None:
+    when = datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
+    patch = (
+        JsonPatch()
+        .add("/when", when)
+        .add("/amount", decimal.Decimal("1.5"))
+        .add("/tags", frozenset({"a"}))
+    )
+    assert patch.apply({}) == {
+        "when": "2026-01-02T03:04:05Z",
+        "amount": "1.5",
+        "tags": ["a"],
+    }
+
+
+def test_model_whose_json_form_does_not_validate_is_rejected() -> None:
+    with pytest.raises(JsonPatchRoundTripError, match="RequiredSerializedOnly"):
+        JsonPatch().replace("/X", 2).apply(RequiredSerializedOnly(x=1))
+
+
+def test_any_field_of_the_result_has_no_tags() -> None:
+    result = (
+        JsonPatch()
+        .replace("/value", [Container(name="a")])
+        .add("/items/-", Spec())
+        .apply(Holder())
+    )
+    assert type(result.value[0]) is dict
+    assert type(result.items[0]) is dict
+    assert type(result.items[0]["containers"]) is list
+
+
+def test_result_of_a_json_document_has_no_tags() -> None:
+    result = JsonPatch().add("/x", [Container(name="a")]).add("/y", Spec()).apply({})
+    assert type(result["x"][0]) is dict
+    assert type(result["y"]) is dict
+    assert type(result["y"]["containers"]) is list
+
+
+# --- Classes after the patch --------------------------------------------------------
+
+
+class Cat(BaseModel):
+    kind: Literal["cat"] = "cat"
+    name: str = ""
+
+
+class Dog(BaseModel):
+    kind: Literal["dog"] = "dog"
+    name: str = ""
+
+
+class Owner(BaseModel):
+    pet: Annotated[Union[Cat, Dog], Field(discriminator="kind")] = Cat()
+
+
+class Small(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    x: int = 0
+
+
+class Large(BaseModel):
+    x: int = 0
+    y: int = 0
+
+
+class EitherOne(BaseModel):
+    u: Union[Small, Large] = Small()
+
+
+class TwoOfAKind(BaseModel):
+    a: SameShapeA = SameShapeA()
+    b: SameShapeB = SameShapeB()
+    small: Small = Small()
+    large: Large = Large()
+
+
+class Loose(BaseModel):
+    data: dict[str, Any] = {}
+
+
+def test_a_changed_discriminator_changes_the_class() -> None:
+    result = JsonPatch().replace("/pet/kind", "dog").apply(Owner(pet=Cat(name="a")))
+    assert result.pet == Dog(name="a")
+
+
+def test_a_model_that_the_patch_changes_is_validated_as_what_it_is_now() -> None:
+    result = JsonPatch().remove("/u/y").apply(EitherOne(u=Large(y=1)))
+    assert type(result.u) is Small
+
+
+@pytest.mark.parametrize("op", ["copy", "move"])
+@pytest.mark.parametrize(
+    ("from_", "path", "check"),
+    [
+        ("/a", "/b", lambda r: type(r.b) is SameShapeB),
+        ("/small", "/large", lambda r: r.large == Large()),
+    ],
+    ids=["same-shape", "other-shape"],
+)
+def test_copied_or_moved_json_is_validated_as_what_is_declared_there(
+    op: str, from_: str, path: str, check: Any
+) -> None:
+    if op == "copy":
+        patch = JsonPatch().copy(path, from_=from_)
+    else:
+        patch = JsonPatch().move(path, from_=from_).add(from_, {})
+    assert check(patch.apply(TwoOfAKind()))
+
+
+def test_a_model_value_under_any_gives_its_json() -> None:
+    result = JsonPatch().add("/data/c", Container(name="a")).apply(Loose())
+    assert result.data == {"c": {"name": "a", "image": "busybox"}}
+
+
+# --- Caches -------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 aliases")
+def test_may_hold_models_does_not_depend_on_what_was_asked_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    namespace: dict[str, Any] = {"Small": Small}
+    exec("type J = list[dict[str, J]] | Small", namespace)  # noqa: S102
+    alias = namespace["J"]
+    inner = dict[str, alias]  # type: ignore[valid-type]
+    monkeypatch.setattr(_apply, "_MAY_HOLD_MODELS", {})
+    assert _apply._may_hold_models(alias)
+    assert _apply._may_hold_models(inner)
+    monkeypatch.setattr(_apply, "_MAY_HOLD_MODELS", {})
+    assert _apply._may_hold_models(inner)
+    assert _apply._may_hold_models(alias)
