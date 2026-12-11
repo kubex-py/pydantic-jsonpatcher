@@ -13,13 +13,18 @@ the patch, plain JSON of the patch) and four forms of the union.
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Callable, Literal, Union
+from typing import Annotated, Any, Callable, Literal, Optional, Union
 
 import pydantic
 import pytest
 from pydantic import BaseModel, Field, RootModel
 
-from pydantic_jsonpatcher import JsonPatch, JsonPatchError, JsonPatchValidationError
+from pydantic_jsonpatcher import (
+    JsonPatch,
+    JsonPatchApplyError,
+    JsonPatchError,
+    JsonPatchValidationError,
+)
 
 
 class CatToy(BaseModel):
@@ -87,6 +92,41 @@ if _discriminator_class is not None:  # pydantic >= 2.5
         ] = Cat()
 
     FORMS["callable"] = (CallableOwner, lambda pet: pet)
+
+    class OptionalCallableOwner(BaseModel):
+        pet: Optional[
+            Annotated[
+                Union[
+                    Annotated[Cat, pydantic.Tag("cat")],
+                    Annotated[Dog, pydantic.Tag("dog")],
+                ],
+                _discriminator_class(_kind),
+            ]
+        ] = Cat()
+
+    FORMS["optional-callable"] = (OptionalCallableOwner, lambda pet: pet)
+
+    def _dict_kind(value: Any) -> Any:
+        # Valid for pydantic, which gives it a dict or a model: not a dict subclass.
+        return value["kind"] if type(value) is dict else value.kind
+
+    class StrictCallableOwner(BaseModel):
+        pet: Annotated[
+            Union[
+                Annotated[Cat, pydantic.Tag("cat")],
+                Annotated[Dog, pydantic.Tag("dog")],
+            ],
+            _discriminator_class(_dict_kind),
+        ] = Cat()
+
+    FORMS["callable-on-dicts"] = (StrictCallableOwner, lambda pet: pet)
+
+
+class OptionalOwner(BaseModel):
+    pet: Optional[Discriminated] = Cat()
+
+
+FORMS["optional-discriminator"] = (OptionalOwner, lambda pet: pet)
 
 
 def _pet(result: BaseModel) -> Any:
@@ -273,4 +313,140 @@ def test_a_model_value_stays_pinned_through_later_operations_around_it(
     patch = patch.replace("/pet/toy", CatToy(n=1))
     patch = _to_dog(patch).replace("/pet/kind", "dog")  # once more through /pet
     with pytest.raises(JsonPatchValidationError, match="CatToy"):
+        patch.apply(document)
+
+
+# --- Cases from the review of the rule ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        lambda p: (
+            p.replace("/pet/kind", "cat").add("/pet/meow", "").remove("/pet/bark")
+        ),
+        lambda p: p.replace("/pet/kind", "cat").move("/pet/meow", from_="/pet/bark"),
+    ],
+    ids=["add-then-remove", "move-rename"],
+)
+@forms
+def test_removing_a_member_does_not_switch_back(form: str, steps: Any) -> None:
+    document, patch = _start(form, "document", Dog(bark="x"))
+    result = steps(patch).replace("/pet/name", 5).apply(document)
+    assert _pet(result).name == 5
+
+
+class WithXY(BaseModel):
+    x: int = 0
+    y: int = 0
+
+
+class FrozenYWithZ(BaseModel):
+    y: int = Field(0, frozen=True)
+    z: int = 0
+
+
+class XYOrZ(BaseModel):
+    m: Union[WithXY, FrozenYWithZ]
+
+
+def test_removing_a_member_does_not_unfreeze() -> None:
+    patch = JsonPatch().add("/m/z", 3).remove("/m/x").replace("/m/y", 9)
+    with pytest.raises(JsonPatchError, match="frozen"):
+        patch.apply(XYOrZ(m=WithXY(x=1, y=2)))
+
+
+class A(BaseModel):
+    kind: Literal["a"] = "a"
+    x: int = 0
+
+
+class B(BaseModel):
+    kind: Literal["b"] = "b"
+    y: int = 0
+
+
+class WrappedA(RootModel[A]):
+    pass
+
+
+class WrappedOrB(BaseModel):
+    item: Annotated[Union[WrappedA, B], Field(discriminator="kind")]
+
+
+# pydantic's serializer warns for a RootModel member of a discriminated union, also
+# in a plain model_dump().
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_a_root_model_member_of_a_discriminated_union() -> None:
+    document = WrappedOrB.model_validate({"item": {"kind": "a", "x": 1}})
+    result = JsonPatch().replace("/item/x", 5).apply(document)
+    assert result.item == WrappedA(A(x=5))
+
+
+@pytest.mark.skipif(_discriminator_class is None, reason="pydantic < 2.5")
+def test_a_callable_discriminator_that_gives_no_tag_is_an_error_of_the_patch() -> None:
+    patch = JsonPatch().replace("/pet/kind", {"a": 1}).replace("/pet/name", 1)
+    with pytest.raises(JsonPatchApplyError):
+        patch.apply(FORMS["callable"][0]())
+
+
+class FrozenX(BaseModel):
+    x: int = Field(0, frozen=True)
+
+
+class FreeX(BaseModel):
+    x: int = 0
+
+
+class DeclaresFrozenX(BaseModel):
+    b: FrozenX = FrozenX()
+    o: Optional[FrozenX] = None
+
+
+@pytest.mark.parametrize("path", ["/b", "/o"])
+def test_a_model_value_is_checked_as_the_class_declared_where_it_is(path: str) -> None:
+    patch = JsonPatch().replace(path, FreeX()).replace(f"{path}/x", 5)
+    with pytest.raises(JsonPatchError, match="frozen"):
+        patch.apply(DeclaresFrozenX())
+
+
+def test_a_value_that_contains_itself_is_an_error_of_its_operation() -> None:
+    value: dict[str, Any] = {}
+    value["self"] = value
+    with pytest.raises(JsonPatchError, match="contains itself") as exc_info:
+        JsonPatch().add("/a", 1).add("/b", value).apply_with_changes({})
+    assert exc_info.value.index == 1
+    assert exc_info.value.applied is not None
+
+
+class SmallToy(BaseModel):
+    n: int = 0
+
+
+class BigToy(BaseModel):
+    n: int = 0
+    bone: int = 0
+
+
+class LiteralCat(BaseModel):
+    kind: Literal["cat"] = "cat"
+    toy: SmallToy = SmallToy()
+
+
+class LiteralDog(BaseModel):
+    kind: Literal["dog"] = "dog"
+    toy: BigToy = BigToy()
+
+
+class LiteralOwner(BaseModel):
+    pet: Union[LiteralCat, LiteralDog] = LiteralCat()
+
+
+def test_models_in_a_model_validation_moves_to_another_member() -> None:
+    document = LiteralOwner(pet=LiteralCat(toy=SmallToy(n=1)))
+    result = JsonPatch().replace("/pet/kind", "dog").apply(document)
+    assert result.pet == LiteralDog(toy=BigToy(n=1))
+    # A model value there is still compared.
+    patch = JsonPatch().replace("/pet/toy", SmallToy(n=1)).replace("/pet/kind", "dog")
+    with pytest.raises(JsonPatchValidationError, match="SmallToy"):
         patch.apply(document)

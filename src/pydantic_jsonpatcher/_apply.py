@@ -208,30 +208,38 @@ def _as_value(node: Any) -> Any:
     return node
 
 
-def _lost_in_json(value: Any, at: str) -> str | None:
+def _lost_in_json(
+    value: Any, at: str, around: frozenset[int] = frozenset()
+) -> str | None:
     """Return the pointer of the first part of `value` that validating its JSON
     form doesn't give back, or `None`. Plain JSON is walked, anything else (a model,
-    a `SecretStr`, a `datetime`) is validated as its own type."""
+    a `SecretStr`, a `datetime`) is validated as its own type. A container in itself
+    has no JSON form."""
     if value is None or (isinstance(value, (str, int)) and not isinstance(value, Enum)):
         return None  # subclasses too: their JSON is what they are
     if type(value) is float and math.isfinite(value):
         return None
+    if isinstance(value, (dict, list, tuple, set, frozenset)):
+        if id(value) in around:
+            msg = f"the value contains itself at {at!r}"
+            raise ValueError(msg)
+        around |= {id(value)}
     if isinstance(value, dict):
         for key, item in value.items():
             token = JsonPointer.from_tokens(str(key))
-            found = _lost_in_json(item, f"{at}{token}")
+            found = _lost_in_json(item, f"{at}{token}", around)
             if found is not None:
                 return found
         return None
     if isinstance(value, (list, tuple)):
         for i, item in enumerate(value):
-            found = _lost_in_json(item, f"{at}/{i}")
+            found = _lost_in_json(item, f"{at}/{i}", around)
             if found is not None:
                 return found
         return None
     if isinstance(value, (set, frozenset)):
         for item in value:
-            found = _lost_in_json(item, at)
+            found = _lost_in_json(item, at, around)
             if found is not None:
                 return found
         return None
@@ -500,10 +508,21 @@ def _restore(
     node: Any,
     annotation: Any,
     changes: list[AppliedOperation] | None,
+    documents: bool = True,
 ) -> None:
-    """Check the classes of the pinned models, and restore what wasn't set."""
-    if isinstance(node, (_ModelJson, _RootJson)) and node.pinned:
-        _check_classes(result, node.pinned, annotation, changes)
+    """Check the classes of the pinned models, and restore what wasn't set.
+
+    Below a model that validated to another class than the one it had for the
+    operations (validation chose another member of a union without a
+    discriminator), the fields are those of the other class, so the models of the
+    document there aren't compared (`documents`): as when the class changes during
+    the patch. Model values of the patch still are.
+    """
+    if isinstance(node, (_ModelJson, _RootJson)):
+        if node.pinned and (documents or node.value):
+            _check_classes(result, node.pinned, annotation, changes)
+        elif node.classes and _classes(result, len(node.classes)) != node.classes:
+            documents = False
     while isinstance(result, RootModel):
         annotation = _root_annotation(type(result))
         result = result.root
@@ -515,16 +534,16 @@ def _restore(
                 is_set.discard(name)
             if holds_models and token in node:
                 item = values.get(name)
-                _restore(item, node[token], field_annotation, changes)
+                _restore(item, node[token], field_annotation, changes, documents)
     elif isinstance(result, dict) and isinstance(node, dict):
         by_key = _by_json_key(result)
         item_annotation = _item_annotation(annotation, "")
         for key, item in node.items():
-            _restore(by_key.get(key), item, item_annotation, changes)
+            _restore(by_key.get(key), item, item_annotation, changes, documents)
     elif isinstance(result, (list, tuple)) and isinstance(node, list):
         for i, (item, json_item) in enumerate(zip(result, node)):
             item_annotation = _item_annotation(annotation, str(i))
-            _restore(item, json_item, item_annotation, changes)
+            _restore(item, json_item, item_annotation, changes, documents)
 
 
 def _classes(result: Any, depth: int) -> tuple[type[Any], ...]:
@@ -608,7 +627,11 @@ def _is_frozen(
 
 
 def _step(
-    node: Any, annotation: Any, token: str, removing: bool = False
+    node: Any,
+    annotation: Any,
+    token: str,
+    removing: bool = False,
+    switch: bool = True,
 ) -> tuple[bool, Any]:
     """Whether the member `token` of the JSON at `node` is frozen, and its
     annotation. In a union without a discriminator, a model whose class has no
@@ -629,7 +652,7 @@ def _step(
         field = cls.model_fields.get(name)
         if field is None and removing:
             return frozen_model, None
-        if field is None and not frozen_model:
+        if field is None and not frozen_model and switch:
             other = _member_with(token, annotation, cls)
             if other is not None:
                 classes[i:] = _chain_of(node, other)
@@ -681,7 +704,9 @@ def _follow_discriminators(
 ) -> None:
     """After an operation, let the discriminators along its paths name the class of
     the models there: a model whose discriminator it changed is another class now,
-    and so are the models in it, even if no later operation goes into them."""
+    and so are the models in it, even if no later operation goes into them. Only
+    discriminators: no member is picked by a field here (the operation may have
+    removed it)."""
     if isinstance(op, JsonPatchTest):
         return
     pointers = [op.path, op.from_] if isinstance(op, JsonPatchMove) else [op.path]
@@ -689,7 +714,7 @@ def _follow_discriminators(
         node, annotation = doc, model_type
         for token in pointer.tokens:
             try:
-                _, annotation = _step(node, annotation, token)
+                _, annotation = _step(node, annotation, token, switch=False)
             except Exception:  # noqa: BLE001  # its checks ran before the operation
                 break
             node = _child(node, token)
@@ -717,12 +742,23 @@ def _classes_of(node: Any, annotation: Any) -> tuple[type[BaseModel], ...]:
     3. JSON without a tag (none in a model's place) is inferred each time.
     """
     if isinstance(node, (_ModelJson, _RootJson)):
-        if not node.classes:
+        if node.classes and not _declares(annotation, node.classes[0]):
+            # A model value of another class than declared here: it validates as
+            # what is declared, so it is checked as that.
+            _set_classes(node, _infer_classes(node, annotation))
+        elif not node.classes:
             node.classes = _infer_classes(node, annotation)
         else:
             _set_classes(node, _rediscriminate(node, annotation, node.classes))
         return node.classes
     return _infer_classes(node, annotation)
+
+
+def _declares(annotation: Any, cls: type[BaseModel]) -> bool:
+    """Whether `cls` can be the value of `annotation`: one of its models, or it
+    declares none (`Any`)."""
+    models = [c for c in _candidates(annotation) if _is_model(c)]
+    return not models or cls in models
 
 
 def _rediscriminate(
@@ -752,13 +788,12 @@ def _discriminated(node: Any, annotation: Any) -> type[BaseModel] | None:
         return _by_discriminator(node, discriminator, models)
     tags = _member_tags(annotation)
     if tags:  # a callable discriminator gives the `Tag` of a member
-        try:
-            tag = discriminator(node)
-        except Exception:  # noqa: BLE001  # it can't tell yet
+        try:  # with the JSON validation gives it, not the tagged
+            return tags.get(discriminator(_plain(node)))
+        except Exception:  # noqa: BLE001  # it can't tell yet, or not a tag
             return None
-        return tags.get(tag)
     try:  # no tags: only validation can tell
-        value = _adapter(annotation).validate_python(node)
+        value = _adapter(annotation).validate_python(_plain(node))
     except Exception:  # not valid yet
         return None
     return type(value) if type(value) in models else None
@@ -774,8 +809,11 @@ def _member_tags(annotation: Any) -> dict[Any, type[BaseModel]]:
         return _member_tags(alias)
     if origin is not typing.Union and origin is not types.UnionType:
         return {}
+    args = [a for a in typing.get_args(annotation) if a is not type(None)]
+    if len(args) == 1:  # `Optional` of the union
+        return _member_tags(args[0])
     tags: dict[Any, type[BaseModel]] = {}
-    for arg in typing.get_args(annotation):
+    for arg in args:
         if typing.get_origin(arg) is not Annotated:
             continue
         base, *metas = typing.get_args(arg)
@@ -797,7 +835,7 @@ def _infer_classes(node: Any, annotation: Any) -> tuple[type[BaseModel], ...]:
     chosen = _discriminated(node, annotation)
     if chosen is None:
         try:
-            value = _adapter(annotation).validate_python(node)
+            value = _adapter(annotation).validate_python(_plain(node))
         except Exception:  # not valid yet: a later operation can complete it
             value = None
         chosen = type(value) if isinstance(value, BaseModel) else None
@@ -815,9 +853,12 @@ def _by_discriminator(
     if not isinstance(node, dict):
         return None
     for model in models:
-        field = model.model_fields.get(name)
-        token = _ALIASES.to_token(model, name)
-        if field is None or token not in node:
+        holder = _inner_model(model)  # a RootModel of a member has its field
+        field = holder.model_fields.get(name) if holder is not None else None
+        if holder is None or field is None:
+            continue
+        token = _ALIASES.to_token(holder, name)
+        if token not in node:
             continue
         if typing.get_origin(field.annotation) is not Literal:
             continue
@@ -828,6 +869,16 @@ def _by_discriminator(
         if node[token] in values:
             return model
     return None
+
+
+def _inner_model(cls: type[BaseModel]) -> type[BaseModel] | None:
+    """The model, or the one a RootModel (of a RootModel...) holds, or `None`."""
+    while issubclass(cls, RootModel):
+        inner = [c for c in _candidates(_root_annotation(cls)) if _is_model(c)]
+        if len(inner) != 1:
+            return None
+        cls = inner[0]
+    return cls
 
 
 def _chain_of(node: Any, cls: type[BaseModel]) -> tuple[type[BaseModel], ...]:
