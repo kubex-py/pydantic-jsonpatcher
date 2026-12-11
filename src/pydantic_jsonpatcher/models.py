@@ -205,8 +205,10 @@ class JsonPatch(RootModel[list[JsonPatchOperation]]):
                 cause, when a model of the document or a model value of the patch
                 that no later operation changed validates to another class.
             JsonPatchRoundTripError: Validating the JSON form of the model doesn't
-                give it back, so the patch would change what it didn't touch. It is
-                raised before any operation runs.
+                give it back, so the patch would change what it didn't touch. Also
+                for a document that isn't a model but holds a value without a JSON
+                form, or one that doesn't survive it (a `SecretStr`). It is raised
+                before any operation runs.
 
         The `applied` of `JsonPatchError` and `JsonPatchValidationError` is `None`:
         `apply` doesn't record the operations. `apply_with_changes` does.

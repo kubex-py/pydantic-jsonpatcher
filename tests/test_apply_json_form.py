@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import datetime
 import decimal
+import enum
 import sys
 from typing import Annotated, Any, Literal, Optional, Union
 
@@ -950,3 +951,308 @@ def test_applying_again_adds_no_adapters() -> None:
     for _ in range(5):
         patch().apply(Holds())
     assert len(_apply._ADAPTERS) == size
+
+
+# --- Types that compare equal -------------------------------------------------------
+
+
+class Level(enum.IntEnum):
+    LOW = 1
+
+
+class Mood(str, enum.Enum):
+    CALM = "calm"
+
+
+class EnumsInAny(BaseModel):
+    level: Any = Level.LOW
+    mood: Any = Mood.CALM
+    y: int = 0
+
+
+class BoolAsInt(BaseModel):
+    flag: Any = True
+    y: int = 0
+
+    @pydantic.field_serializer("flag")
+    def _flag(self, flag: Any) -> Any:
+        return int(flag)
+
+
+@pytest.mark.parametrize(
+    "document", [EnumsInAny(), BoolAsInt()], ids=["enum-in-any", "bool-as-int"]
+)
+def test_a_value_that_comes_back_as_another_type_is_rejected(document: Any) -> None:
+    with pytest.raises(JsonPatchRoundTripError):
+        JsonPatch().replace("/y", 1).apply(document)
+
+
+def test_a_model_value_that_comes_back_as_another_type_is_rejected() -> None:
+    class Holds(BaseModel):
+        value: Any = None
+
+    with pytest.raises(JsonPatchError, match="survive"):
+        JsonPatch().replace("/value", EnumsInAny()).apply(Holds())
+
+
+# --- A document that isn't a model ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "document",
+    [{"pw": SecretStr("s")}, {"o": Opaque()}, [Opaque()]],
+    ids=["secret", "opaque", "opaque-in-list"],
+)
+def test_a_json_document_that_does_not_survive_its_json_form_is_rejected(
+    document: Any,
+) -> None:
+    with pytest.raises(JsonPatchRoundTripError):
+        JsonPatch().apply(document)
+
+
+# --- move -----------------------------------------------------------------------------
+
+
+class LooseValue(BaseModel):
+    kind: Literal["loose"] = "loose"
+    value: int = 0
+
+
+class LockedValue(BaseModel):
+    kind: Literal["locked"] = "locked"
+    value: int = Field(0, frozen=True)
+
+
+class MixedItems(BaseModel):
+    items: list[Union[int, LooseValue, LockedValue]] = []
+
+
+def test_move_checks_its_destination_after_its_source_is_removed() -> None:
+    document = MixedItems(items=[10, LooseValue(value=1), LockedValue(value=2)])
+    with pytest.raises(JsonPatchError, match="frozen"):
+        JsonPatch().move("/items/1/value", from_="/items/0").apply(document)
+    # The other way round, the destination is the free one once the source is gone.
+    document = MixedItems(items=[10, LockedValue(value=2), LooseValue(value=1)])
+    result = JsonPatch().move("/items/1/value", from_="/items/0").apply(document)
+    assert result.items == [LockedValue(value=2), LooseValue(value=10)]
+
+
+class FrozenX(BaseModel):
+    x: int = Field(0, frozen=True)
+    y: int = 0
+
+
+def test_move_to_the_same_location_changes_nothing() -> None:
+    result = JsonPatch().move("/y", from_="/y").apply(FrozenX())
+    assert result.model_fields_set == set()
+    assert JsonPatch().move("/x", from_="/x").apply(FrozenX()) == FrozenX()
+
+
+# --- model_fields_set when the class changes -------------------------------------------
+
+
+class DefaultZero(BaseModel):
+    x: int = 0
+    y: int = 1
+
+
+class DefaultFive(BaseModel):
+    x: int = 5
+    y: int = 1
+
+
+class ZeroAndFive(BaseModel):
+    a: DefaultZero = DefaultZero()
+    b: Optional[DefaultFive] = None
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        JsonPatch().copy("/b", from_="/a"),
+        # Written through, a model value of the patch is no longer pinned.
+        JsonPatch().add("/b", DefaultZero(y=2)).replace("/b/y", 2),
+    ],
+    ids=["copy", "model-value-changed"],
+)
+def test_unset_fields_of_another_class_are_not_restored(patch: JsonPatch) -> None:
+    result = patch.apply(ZeroAndFive(a=DefaultZero(y=2)))
+    assert result.b == DefaultFive(x=0, y=2)
+    again = ZeroAndFive.model_validate(result.model_dump(exclude_unset=True))
+    assert again.b == result.b
+
+
+class LooseZero(BaseModel):
+    kind: Literal["loose"] = "loose"
+    x: int = 0
+
+
+class LockedNine(BaseModel):
+    kind: Literal["locked"] = "locked"
+    x: int = 9
+
+
+class ZeroOrNine(BaseModel):
+    item: Annotated[Union[LooseZero, LockedNine], Field(discriminator="kind")] = (
+        LooseZero()
+    )
+
+
+def test_unset_fields_are_not_restored_after_a_discriminator_switch() -> None:
+    result = JsonPatch().replace("/item/kind", "locked").apply(ZeroOrNine())
+    assert result.item == LockedNine(x=0)
+    again = ZeroOrNine.model_validate(result.model_dump(exclude_unset=True))
+    assert again.item == result.item
+
+
+class Item(BaseModel):
+    id: int
+    label: str = ""
+
+
+class Sorted(BaseModel):
+    items: list[Item] = []
+
+    @pydantic.field_validator("items")
+    @classmethod
+    def _sort(cls, items: list[Item]) -> list[Item]:
+        return sorted(items, key=lambda item: item.id)
+
+
+def test_fields_set_follow_items_a_validator_reorders() -> None:
+    document = Sorted(items=[Item(id=1), Item(id=2, label="keep")])
+    result = JsonPatch().replace("/items/0/id", 3).apply(document)
+    assert result.items == [Item(id=2, label="keep"), Item(id=3)]
+    again = Sorted.model_validate(result.model_dump(exclude_unset=True))
+    assert again == result
+
+
+# --- Containers in unions ---------------------------------------------------------------
+
+
+class FrozenInDict(BaseModel):
+    x: int = Field(0, frozen=True)
+
+
+class ListOrDict(BaseModel):
+    item: Union[list[int], dict[str, FrozenInDict]] = []
+
+
+def test_items_of_a_union_of_containers_are_those_of_the_json_shape() -> None:
+    document = ListOrDict(item={"key": FrozenInDict(x=1)})
+    with pytest.raises(JsonPatchError, match="frozen"):
+        JsonPatch().replace("/item/key/x", 2).apply(document)
+
+
+# --- Aliases --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("validation_alias", "accepted"),
+    [
+        ("data", True),
+        (pydantic.AliasPath("data"), True),
+        (pydantic.AliasChoices("data", pydantic.AliasPath("d", "v")), True),
+        (pydantic.AliasChoices(pydantic.AliasPath("data", "v"), "data"), True),
+        (pydantic.AliasPath("data", "value"), False),
+        (pydantic.AliasChoices(pydantic.AliasPath("data", "v")), False),
+    ],
+    ids=["str", "path", "choices", "path-then-str", "into-it", "choices-into-it"],
+)
+def test_a_member_validation_reads_only_part_of_is_not_written(
+    validation_alias: Any, accepted: bool
+) -> None:
+    holder: Any = pydantic.create_model(
+        "DataCount",
+        count=(
+            int,
+            Field(0, serialization_alias="data", validation_alias=validation_alias),
+        ),
+    )
+    patch = JsonPatch().replace("/data", 5)
+    if accepted:
+        result: Any = patch.apply(holder())
+        assert result.count == 5
+    else:
+        with pytest.raises(JsonPatchError, match="doesn't accept"):
+            patch.apply(holder())
+
+
+# --- Unions in unions ---------------------------------------------------------------
+
+
+class LooseKind(BaseModel):
+    kind: Literal["loose"] = "loose"
+    x: int = 0
+
+
+class LockedKind(BaseModel):
+    kind: Literal["locked"] = "locked"
+    x: int = Field(0, frozen=True)
+
+
+def _pick(value: Any) -> str:
+    return str(value["kind"] if isinstance(value, dict) else value.kind)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 aliases")
+def test_a_tagged_member_behind_a_type_alias_is_a_member() -> None:
+    discriminator_class = getattr(pydantic, "Discriminator", None)
+    if discriminator_class is None:
+        pytest.skip("pydantic < 2.5 has no Discriminator")
+    namespace: dict[str, Any] = {
+        "Annotated": Annotated,
+        "LockedKind": LockedKind,
+        "Tag": pydantic.Tag,
+    }
+    exec('type LockedChoice = Annotated[LockedKind, Tag("locked")]', namespace)  # noqa: S102
+    locked_choice: Any = namespace["LockedChoice"]
+    item: Any = Annotated[
+        Union[Annotated[LooseKind, pydantic.Tag("loose")], locked_choice],
+        discriminator_class(_pick),
+    ]
+    holder: Any = pydantic.create_model("HoldsAliasMember", item=(item, LooseKind()))
+    patch = JsonPatch().replace("/item/kind", "locked").replace("/item/x", 5)
+    with pytest.raises(JsonPatchError, match="frozen"):
+        patch.apply(holder())
+
+
+class Left(BaseModel):
+    kind: Literal["wrapped"] = "wrapped"
+    sub: Literal["left"] = "left"
+    x: int = 0
+
+
+class Right(BaseModel):
+    kind: Literal["wrapped"] = "wrapped"
+    sub: Literal["right"] = "right"
+    x: int = Field(0, frozen=True)
+
+
+class Nested(BaseModel):
+    item: Union[
+        LooseKind, Annotated[Union[Left, Right], Field(discriminator="sub")]
+    ] = Field(LooseKind(), discriminator="kind")
+
+
+@pytest.mark.parametrize(
+    ("document", "patch"),
+    [
+        (Nested(item=Right()), JsonPatch().replace("/item/x", 5)),
+        (
+            Nested(),
+            JsonPatch()
+            .replace("/item", {"kind": "wrapped", "sub": "right"})
+            .add("/item/x", 5),
+        ),
+    ],
+    ids=["document", "switched"],
+)
+def test_a_union_in_a_tagged_union_is_decided_by_its_own_discriminator(
+    document: Nested, patch: JsonPatch
+) -> None:
+    with pytest.raises(JsonPatchError, match="frozen"):
+        patch.apply(document)
+    assert JsonPatch().replace("/item/x", 5).apply(Nested(item=Left())).item == Left(
+        x=5
+    )

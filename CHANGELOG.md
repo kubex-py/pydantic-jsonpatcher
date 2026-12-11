@@ -17,8 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   result that isn't valid for the model raises `JsonPatchValidationError` (the
   `pydantic.ValidationError` is its `__cause__`; without a cause when a model would
   change its class). Both derive from `JsonPatchApplyError`. A
-  model that doesn't survive its JSON form raises `JsonPatchRoundTripError` before any
-  operation runs; a value of the patch that doesn't fails its operation with `JsonPatchError`.
+  model that doesn't survive its JSON form (or a JSON document holding a value that
+  doesn't) raises `JsonPatchRoundTripError` before any operation runs; a value of the
+  patch that doesn't fails its operation with `JsonPatchError`.
 - `JsonPatch.apply_with_changes()` also returns an `AppliedOperation` for each operation, with
   the JSON values at its path before and after it (`ABSENT` where there is none). The errors
   of a patch that fails carry the operations applied before the failure in `applied`.

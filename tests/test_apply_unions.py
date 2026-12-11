@@ -8,7 +8,8 @@ validation, the pinned models (of the document and model values of the patch tha
 the patch didn't change) must have kept their class.
 
 Each case runs for three origins of the model (in the document, a model value of
-the patch, plain JSON of the patch) and four forms of the union.
+the patch, plain JSON of the patch) and each form of the union in `FORMS` (fewer
+before pydantic 2.5, which has no callable `Discriminator`).
 """
 
 from __future__ import annotations
