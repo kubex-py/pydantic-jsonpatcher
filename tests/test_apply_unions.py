@@ -62,8 +62,9 @@ class PetRoot(RootModel[Discriminated]):
     pass
 
 
-class RootOwner(BaseModel):
-    pet: PetRoot = PetRoot(Cat())
+# pydantic 2.0.0 can't build a model with a field of a RootModel of a discriminated
+# union (TypeError: `discriminator` can only be used with `Union` type ...); 2.0.1 can.
+HOLDS_DISCRIMINATED_ROOT = pydantic.VERSION != "2.0"
 
 
 class PlainOwner(BaseModel):
@@ -76,9 +77,15 @@ def _kind(value: Any) -> Any:
 
 FORMS: dict[str, tuple[type[BaseModel], Callable[[BaseModel], Any]]] = {
     "discriminator": (StrOwner, lambda pet: pet),
-    "root-model": (RootOwner, PetRoot),
     "no-discriminator": (PlainOwner, lambda pet: pet),
 }
+
+if HOLDS_DISCRIMINATED_ROOT:
+
+    class RootOwner(BaseModel):
+        pet: PetRoot = PetRoot(Cat())
+
+    FORMS["root-model"] = (RootOwner, PetRoot)
 
 _discriminator_class = getattr(pydantic, "Discriminator", None)
 if _discriminator_class is not None:  # pydantic >= 2.5
@@ -477,16 +484,21 @@ class WrappedSides(
     pass
 
 
-class LooseOrWrapped(BaseModel):
-    item: Annotated[Union[Loose, WrappedSides], Field(discriminator="kind")] = Loose()
-
-
 # pydantic's serializer warns for a RootModel member of a discriminated union.
 @pytest.mark.filterwarnings("ignore::UserWarning")
+@pytest.mark.skipif(
+    not HOLDS_DISCRIMINATED_ROOT,
+    reason="pydantic 2.0.0 can't hold a RootModel of a discriminated union",
+)
 @pytest.mark.parametrize(("sub", "frozen"), [("left", True), ("right", False)])
 def test_a_root_model_member_that_is_a_union_of_a_discriminated_union(
     sub: str, frozen: bool
 ) -> None:
+    class LooseOrWrapped(BaseModel):
+        item: Annotated[Union[Loose, WrappedSides], Field(discriminator="kind")] = (
+            Loose()
+        )
+
     patch = JsonPatch().replace("/item/kind", "wrapped").replace("/item/x", 5)
     document = LooseOrWrapped(item=Loose(sub=sub))
     if frozen:

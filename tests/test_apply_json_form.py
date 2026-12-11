@@ -7,7 +7,7 @@ import datetime
 import decimal
 import enum
 import sys
-from typing import Annotated, Any, Literal, Optional, Union
+from typing import Annotated, Any, Callable, Literal, Optional, Union
 
 import pydantic
 import pytest
@@ -779,18 +779,33 @@ class OtherPetRoot(RootModel[OtherPet]):
     pass
 
 
-class HoldsPetRoot(BaseModel):
-    r: PetRoot = PetRoot(FreeCat())
+# pydantic 2.0.0 can't build a model with a field of a RootModel of a discriminated
+# union (TypeError: `discriminator` can only be used with `Union` type ...); 2.0.1 can.
+HOLDS_DISCRIMINATED_ROOT = pydantic.VERSION != "2.0"
+needs_held_discriminated_root = pytest.mark.skipif(
+    not HOLDS_DISCRIMINATED_ROOT,
+    reason="pydantic 2.0.0 can't hold a RootModel of a discriminated union",
+)
 
 
 @pytest.mark.parametrize(
-    ("document", "prefix"),
-    [(PetRoot(FreeCat()), ""), (HoldsPetRoot(), "/r")],
-    ids=["root", "nested"],
+    ("make", "prefix"),
+    [
+        pytest.param(lambda: PetRoot(FreeCat()), "", id="root"),
+        pytest.param(
+            lambda: pydantic.create_model(
+                "HoldsPetRoot", r=(PetRoot, PetRoot(FreeCat()))
+            )(),
+            "/r",
+            id="nested",
+            marks=needs_held_discriminated_root,
+        ),
+    ],
 )
 def test_a_changed_discriminator_of_a_root_model_decides_for_later_operations(
-    document: BaseModel, prefix: str
+    make: Callable[[], BaseModel], prefix: str
 ) -> None:
+    document = make()
     switch = JsonPatch().replace(f"{prefix}/kind", "dog")
     with pytest.raises(JsonPatchError, match="frozen"):
         copy.deepcopy(switch).replace(f"{prefix}/name", 5).apply(document)
@@ -931,6 +946,7 @@ class FreePetRoot(
     pass
 
 
+@needs_held_discriminated_root
 def test_applying_again_adds_no_adapters() -> None:
     class Holds(BaseModel):
         pet: Annotated[Union[FreeCat, FreeDog], Field(discriminator="kind")] = FreeCat()
