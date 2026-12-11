@@ -201,9 +201,9 @@ class JsonPatch(RootModel[list[JsonPatchOperation]]):
                 survive its JSON form.
                 `JsonPatchTestFailedError` when a `test` finds a different value.
             JsonPatchValidationError: The result isn't valid for the model. The
-                `pydantic.ValidationError` is its `__cause__`. Also when a model the
-                patch didn't change, or a model value of the patch, validates to
-                another class.
+                `pydantic.ValidationError` is its `__cause__`. Also, without a
+                cause, when a model of the document or a model value of the patch
+                that no later operation changed validates to another class.
             JsonPatchRoundTripError: Validating the JSON form of the model doesn't
                 give it back, so the patch would change what it didn't touch. It is
                 raised before any operation runs.
