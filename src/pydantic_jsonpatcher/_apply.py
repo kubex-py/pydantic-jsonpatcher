@@ -850,35 +850,32 @@ def _infer_classes(node: Any, annotation: Any) -> tuple[type[BaseModel], ...]:
 def _by_discriminator(
     node: Any, name: str, models: list[type[BaseModel]]
 ) -> type[BaseModel] | None:
+    """The member whose discriminator field `name` has the value in the JSON. A
+    RootModel member has it on the models it holds, any of them: which one is for
+    its own root to decide."""
     if not isinstance(node, dict):
         return None
     for model in models:
-        holder = _inner_model(model)  # a RootModel of a member has its field
-        field = holder.model_fields.get(name) if holder is not None else None
-        if holder is None or field is None:
-            continue
-        token = _ALIASES.to_token(holder, name)
-        if token not in node:
-            continue
-        if typing.get_origin(field.annotation) is not Literal:
-            continue
-        values = [
-            a.value if isinstance(a, Enum) else a
-            for a in typing.get_args(field.annotation)
-        ]
-        if node[token] in values:
-            return model
+        for holder in _inner_models(model):
+            field = holder.model_fields.get(name)
+            if field is None or typing.get_origin(field.annotation) is not Literal:
+                continue
+            token = _ALIASES.to_token(holder, name)
+            values = [
+                a.value if isinstance(a, Enum) else a
+                for a in typing.get_args(field.annotation)
+            ]
+            if token in node and node[token] in values:
+                return model
     return None
 
 
-def _inner_model(cls: type[BaseModel]) -> type[BaseModel] | None:
-    """The model, or the one a RootModel (of a RootModel...) holds, or `None`."""
-    while issubclass(cls, RootModel):
-        inner = [c for c in _candidates(_root_annotation(cls)) if _is_model(c)]
-        if len(inner) != 1:
-            return None
-        cls = inner[0]
-    return cls
+def _inner_models(cls: type[BaseModel]) -> list[type[BaseModel]]:
+    """The model, or the models a RootModel (of RootModels, of unions) can hold."""
+    if not issubclass(cls, RootModel):
+        return [cls]
+    inner = [c for c in _candidates(_root_annotation(cls)) if _is_model(c)]
+    return [m for c in inner if c is not cls for m in _inner_models(c)]
 
 
 def _chain_of(node: Any, cls: type[BaseModel]) -> tuple[type[BaseModel], ...]:

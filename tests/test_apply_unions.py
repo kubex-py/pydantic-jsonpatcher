@@ -450,3 +450,46 @@ def test_models_in_a_model_validation_moves_to_another_member() -> None:
     patch = JsonPatch().replace("/pet/toy", SmallToy(n=1)).replace("/pet/kind", "dog")
     with pytest.raises(JsonPatchValidationError, match="SmallToy"):
         patch.apply(document)
+
+
+class Left(BaseModel):
+    kind: Literal["wrapped"] = "wrapped"
+    sub: Literal["left"] = "left"
+    x: int = Field(0, frozen=True)
+
+
+class Right(BaseModel):
+    kind: Literal["wrapped"] = "wrapped"
+    sub: Literal["right"] = "right"
+    x: int = 0
+
+
+class Loose(BaseModel):
+    kind: Literal["loose"] = "loose"
+    sub: str = ""
+    x: int = 0
+
+
+class WrappedSides(
+    RootModel[Annotated[Union[Left, Right], Field(discriminator="sub")]]
+):
+    pass
+
+
+class LooseOrWrapped(BaseModel):
+    item: Annotated[Union[Loose, WrappedSides], Field(discriminator="kind")] = Loose()
+
+
+# pydantic's serializer warns for a RootModel member of a discriminated union.
+@pytest.mark.filterwarnings("ignore::UserWarning")
+@pytest.mark.parametrize(("sub", "frozen"), [("left", True), ("right", False)])
+def test_a_root_model_member_that_is_a_union_of_a_discriminated_union(
+    sub: str, frozen: bool
+) -> None:
+    patch = JsonPatch().replace("/item/kind", "wrapped").replace("/item/x", 5)
+    document = LooseOrWrapped(item=Loose(sub=sub))
+    if frozen:
+        with pytest.raises(JsonPatchError, match="frozen"):
+            patch.apply(document)
+    else:
+        assert patch.apply(document).item == WrappedSides(Right(x=5))
