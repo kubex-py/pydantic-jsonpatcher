@@ -747,15 +747,29 @@ def _is_model(value: Any) -> bool:
     return isinstance(value, type) and issubclass(value, BaseModel)
 
 
+_FIELD_ANNOTATIONS: dict[Any, Any] = {}
+
+
 def _field_annotation(field: Any) -> Any:
+    """The annotation of a field, with its discriminator. Cached per field (which
+    hashes by identity): the annotation keys the cache of `TypeAdapter`s, and an
+    `Annotated` with a new `FieldInfo` in it would be a new key on every call."""
     if field is None:
         return Any
+    try:
+        return _FIELD_ANNOTATIONS[field]
+    except KeyError:
+        pass
+    annotation = field.annotation
     if field.discriminator is not None:
-        return Annotated[field.annotation, Field(discriminator=field.discriminator)]
-    for meta in field.metadata:  # a callable `Discriminator` is kept here
-        if getattr(meta, "discriminator", None) is not None:
-            return Annotated[field.annotation, meta]
-    return field.annotation
+        annotation = Annotated[annotation, Field(discriminator=field.discriminator)]
+    else:
+        for meta in field.metadata:  # a callable `Discriminator` is kept here
+            if getattr(meta, "discriminator", None) is not None:
+                annotation = Annotated[annotation, meta]
+                break
+    _FIELD_ANNOTATIONS[field] = annotation
+    return annotation
 
 
 def _candidates(annotation: Any) -> list[Any]:

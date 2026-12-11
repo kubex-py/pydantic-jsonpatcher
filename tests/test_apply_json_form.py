@@ -919,3 +919,34 @@ class OptionalPair(BaseModel):
 def test_json_a_value_added_keeps_its_class_between_operations() -> None:
     patch = JsonPatch().add("/u", {"x": 1, "y": 2}).remove("/u/y").add("/u/y", 3)
     assert patch.apply(OptionalPair()).u == Pair(x=1, y=3)
+
+
+# --- Caches that grow ---------------------------------------------------------------
+
+
+class FreePetRoot(
+    RootModel[Annotated[Union[FreeCat, FreeDog], Field(discriminator="kind")]]
+):
+    pass
+
+
+def test_applying_again_adds_no_adapters() -> None:
+    class Holds(BaseModel):
+        pet: Annotated[Union[FreeCat, FreeDog], Field(discriminator="kind")] = FreeCat()
+        r: FreePetRoot = FreePetRoot(FreeCat())
+
+    def patch() -> JsonPatch:
+        return (
+            JsonPatch()
+            .replace("/pet", {"name": 1})
+            .add("/pet/kind", "dog")
+            .replace("/r", {"name": 1})
+            .add("/r/kind", "dog")
+        )
+
+    for _ in range(2):
+        patch().apply(Holds())
+    size = len(_apply._ADAPTERS)
+    for _ in range(5):
+        patch().apply(Holds())
+    assert len(_apply._ADAPTERS) == size
