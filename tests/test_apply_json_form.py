@@ -1391,3 +1391,62 @@ def test_a_model_a_validator_dropped_is_not_an_error() -> None:
     document = Deduplicated(items=[Item(id=2), Item(id=1)])
     result = JsonPatch().add("/items/-", Item(id=2)).apply(document)
     assert [item.id for item in result.items] == [2, 1]
+
+
+class UpsertCat(BaseModel):
+    name: str
+    meow: bool = True
+
+
+class UpsertDog(BaseModel):
+    name: str
+    bark: bool
+    age: int = 0
+
+
+class Upserted(BaseModel):
+    items: list[Union[UpsertCat, UpsertDog]] = []
+
+    @pydantic.field_validator("items")
+    @classmethod
+    def _upsert(
+        cls, items: list[Union[UpsertCat, UpsertDog]]
+    ) -> list[Union[UpsertCat, UpsertDog]]:
+        by_name = {item.name: item for item in items}
+        return sorted(by_name.values(), key=lambda item: item.name)
+
+
+def test_a_pinned_model_a_validator_dropped_beside_a_changed_item_is_not_an_error() -> (
+    None
+):
+    document = Upserted(items=[UpsertCat(name="rex")])
+    result = JsonPatch().add("/items/-", {"name": "rex", "bark": True}).apply(document)
+    # What validation gives (a dog, or a cat before pydantic's smart unions).
+    patched = {"items": [{"name": "rex", "meow": True}, {"name": "rex", "bark": True}]}
+    assert result == Upserted.model_validate(patched)
+
+
+class IdA(BaseModel):
+    kind: Literal["a"] = "a"
+    id: int
+    label: str = ""
+
+
+class IdB(BaseModel):
+    kind: Literal["b"] = "b"
+    id: int
+
+
+class DedupedById(BaseModel):
+    items: list[Annotated[Union[IdA, IdB], Field(discriminator="kind")]] = []
+
+    @pydantic.field_validator("items")
+    @classmethod
+    def _dedupe(cls, items: list[Union[IdA, IdB]]) -> list[Union[IdA, IdB]]:
+        return list({item.id: item for item in items}.values())
+
+
+def test_a_pinned_model_a_dedupe_replaced_is_not_an_error() -> None:
+    document = DedupedById(items=[IdA(id=1), IdB(id=2)])
+    result = JsonPatch().add("/items/-", {"kind": "a", "id": 2}).apply(document)
+    assert result.items == [IdA(id=1), IdA(id=2)]

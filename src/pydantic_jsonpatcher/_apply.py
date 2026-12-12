@@ -603,14 +603,21 @@ def _check_unpaired(
 ) -> None:
     """Check the class of the pinned JSON items `_pairs` found no item for, as a
     validator moved and changed them: each has to be one of the items left, of its
-    class. When none is left, a validator dropped it, which is no error."""
-    left = [item for i, item in enumerate(result) if i not in {i for i, _ in pairs}]
-    paired = {j for _, j in pairs}
-    for j, json_item in enumerate(node):
-        if j in paired or not isinstance(json_item, (_ModelJson, _RootJson)):
+    class. When fewer items are left than JSON items, a validator dropped some (an
+    upsert, a dedupe), and any of the pinned ones can be among them: none is
+    checked."""
+    paired_results = {i for i, _ in pairs}
+    paired_json = {j for _, j in pairs}
+    left = [item for i, item in enumerate(result) if i not in paired_results]
+    unpaired = [j for j in range(len(node)) if j not in paired_json]
+    if len(left) < len(unpaired):
+        return
+    for j in unpaired:
+        json_item = node[j]
+        if not isinstance(json_item, (_ModelJson, _RootJson)):
             continue
         expected = json_item.pinned
-        if not expected or not (documents or json_item.value) or not left:
+        if not expected or not (documents or json_item.value):
             continue
         same = [
             k
