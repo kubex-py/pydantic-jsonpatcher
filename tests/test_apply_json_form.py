@@ -6,6 +6,7 @@ import copy
 import datetime
 import decimal
 import enum
+import math
 import sys
 from typing import Annotated, Any, Callable, Literal, Optional, Union
 
@@ -1272,3 +1273,121 @@ def test_a_union_in_a_tagged_union_is_decided_by_its_own_discriminator(
     assert JsonPatch().replace("/item/x", 5).apply(Nested(item=Left())).item == Left(
         x=5
     )
+
+
+class PlainB(BaseModel):
+    kind: Literal["b"] = "b"
+    x: int = 0
+
+
+class PlainC(BaseModel):
+    kind: Literal["c"] = "c"
+    x: int = Field(0, frozen=True)
+
+
+class NestedPlain(BaseModel):
+    item: Annotated[
+        Union[LooseKind, Annotated[Union[PlainB, PlainC], Field(description="b or c")]],
+        Field(discriminator="kind"),
+    ] = PlainB()
+
+
+def test_a_plain_union_in_a_tagged_union_is_decided_by_the_outer_discriminator() -> (
+    None
+):
+    patch = JsonPatch().replace("/item/kind", "c").replace("/item/x", 5)
+    with pytest.raises(JsonPatchError, match="frozen"):
+        patch.apply(NestedPlain(item=PlainB(x=1)))
+    result = JsonPatch().replace("/item/kind", "b").replace("/item/x", 5)
+    assert result.apply(NestedPlain(item=PlainC())).item == PlainB(x=5)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 aliases")
+def test_a_plain_union_behind_a_type_alias_is_decided_by_the_outer_discriminator() -> (
+    None
+):
+    namespace: dict[str, Any] = {"Union": Union, "PlainB": PlainB, "PlainC": PlainC}
+    exec("type BC = Union[PlainB, PlainC]", namespace)  # noqa: S102
+    bc: Any = namespace["BC"]
+    item: Any = Annotated[Union[LooseKind, bc], Field(discriminator="kind")]
+    holder: Any = pydantic.create_model("HoldsPlainAlias", item=(item, PlainB(x=1)))
+    patch = JsonPatch().replace("/item/kind", "c").replace("/item/x", 5)
+    with pytest.raises(JsonPatchError, match="frozen"):
+        patch.apply(holder())
+
+
+class LooseSub(BaseModel):
+    kind: Literal["loose"] = "loose"
+    sub: str = ""
+    x: int = 0
+
+
+def test_a_tagged_member_keeps_its_own_discriminator() -> None:
+    discriminator_class = getattr(pydantic, "Discriminator", None)
+    if discriminator_class is None:
+        pytest.skip("pydantic < 2.5 has no Discriminator")
+
+    class Holds(BaseModel):
+        item: Annotated[
+            Union[
+                Annotated[LooseSub, pydantic.Tag("loose")],
+                Annotated[
+                    Union[Left, Right],
+                    Field(discriminator="sub"),
+                    pydantic.Tag("wrapped"),
+                ],
+            ],
+            discriminator_class(_pick),
+        ] = LooseSub()
+
+    patch = JsonPatch().replace("/item/kind", "wrapped").replace("/item/x", 5)
+    with pytest.raises(JsonPatchError, match="frozen"):
+        patch.apply(Holds(item=LooseSub(sub="right")))
+    result: Any = patch.apply(Holds(item=LooseSub(sub="left")))
+    assert result.item == Left(x=5)
+
+
+# --- NaN ------------------------------------------------------------------------------
+
+
+def test_nan_survives_its_json_form() -> None:
+    result = JsonPatch().add("/y", float("nan")).apply({"x": float("nan")})
+    assert math.isnan(result["x"])
+    assert math.isnan(result["y"])
+
+
+# --- Items a validator moved ------------------------------------------------------------
+
+
+class OtherItem(BaseModel):
+    id: int
+
+
+class SortedUnion(BaseModel):
+    items: list[Union[Item, OtherItem]] = []
+
+    @pydantic.field_validator("items")
+    @classmethod
+    def _sort(cls, items: list[Union[Item, OtherItem]]) -> list[Union[Item, OtherItem]]:
+        return sorted(items, key=lambda item: item.id)
+
+
+def test_a_model_value_a_validator_moved_keeps_its_class() -> None:
+    document = SortedUnion(items=[Item(id=1), Item(id=2)])
+    with pytest.raises(JsonPatchValidationError, match="OtherItem"):
+        JsonPatch().replace("/items/0", OtherItem(id=3)).apply(document)
+
+
+class Deduplicated(BaseModel):
+    items: list[Item] = []
+
+    @pydantic.field_validator("items")
+    @classmethod
+    def _dedupe(cls, items: list[Item]) -> list[Item]:
+        return sorted({item.id: item for item in items}.values(), key=lambda i: -i.id)
+
+
+def test_a_model_a_validator_dropped_is_not_an_error() -> None:
+    document = Deduplicated(items=[Item(id=2), Item(id=1)])
+    result = JsonPatch().add("/items/-", Item(id=2)).apply(document)
+    assert [item.id for item in result.items] == [2, 1]

@@ -256,8 +256,8 @@ def _lost_in_json(
     has no JSON form."""
     if value is None or (isinstance(value, (str, int)) and not isinstance(value, Enum)):
         return None  # subclasses too: their JSON is what they are
-    if type(value) is float and math.isfinite(value):
-        return None
+    if type(value) is float:
+        return None  # NaN and the infinities too: it gives them back as they are
     if isinstance(value, (dict, list, tuple, set, frozenset)):
         if id(value) in around:
             msg = f"the value contains itself at {at!r}"
@@ -585,9 +585,44 @@ def _restore(
         for key, item in node.items():
             _restore(by_key.get(key), item, item_annotation, changes, documents)
     elif isinstance(result, (list, tuple)) and isinstance(node, list):
-        for i, j in _pairs(result, node):
+        pairs = _pairs(result, node)
+        for i, j in pairs:
             item_annotation = _item_annotation(annotation, str(j), node)
             _restore(result[i], node[j], item_annotation, changes, documents)
+        if len(pairs) < len(node):
+            _check_unpaired(result, node, pairs, annotation, changes, documents)
+
+
+def _check_unpaired(
+    result: Sequence[Any],
+    node: list[Any],
+    pairs: list[tuple[int, int]],
+    annotation: Any,
+    changes: list[AppliedOperation] | None,
+    documents: bool,
+) -> None:
+    """Check the class of the pinned JSON items `_pairs` found no item for, as a
+    validator moved and changed them: each has to be one of the items left, of its
+    class. When none is left, a validator dropped it, which is no error."""
+    left = [item for i, item in enumerate(result) if i not in {i for i, _ in pairs}]
+    paired = {j for _, j in pairs}
+    for j, json_item in enumerate(node):
+        if j in paired or not isinstance(json_item, (_ModelJson, _RootJson)):
+            continue
+        expected = json_item.pinned
+        if not expected or not (documents or json_item.value) or not left:
+            continue
+        same = [
+            k
+            for k, item in enumerate(left)
+            if _classes(item, len(expected)) == expected
+        ]
+        if not same:  # raises, unless no model can be declared there
+            _check_classes(
+                left[0], expected, _item_annotation(annotation, str(j), node), changes
+            )
+        else:
+            left.pop(same[0])
 
 
 def _pairs(result: Sequence[Any], node: list[Any]) -> list[tuple[int, int]]:
@@ -875,8 +910,9 @@ def _discriminated(node: Any, annotation: Any) -> type[BaseModel] | None:
     if isinstance(discriminator, str):
         for member in _members(annotation):
             leaves = [c for c in _candidates(member) if _is_model(c)]
-            if _by_discriminator(node, discriminator, leaves) is not None:
-                return _in_member(node, member)
+            chosen = _by_discriminator(node, discriminator, leaves)
+            if chosen is not None:
+                return _in_member(node, member, chosen)
         return None
     tags = _member_tags(annotation)
     if tags:  # a callable discriminator gives the `Tag` of a member
@@ -892,14 +928,19 @@ def _discriminated(node: Any, annotation: Any) -> type[BaseModel] | None:
     return type(value) if type(value) in models else None
 
 
-def _in_member(node: Any, member: Any) -> type[BaseModel] | None:
+def _in_member(
+    node: Any, member: Any, chosen: type[BaseModel] | None = None
+) -> type[BaseModel] | None:
     """The model of the member a discriminator chose: the one it is, or the one
-    its own discriminator names if it is a discriminated union. A union without
-    one can't tell."""
+    its own discriminator names if it is a discriminated union. Else, in a union
+    without one, `chosen`: what a discriminator field names among its models, as
+    pydantic flattens such a union into the outer one. A callable gives none."""
     leaves: list[type[BaseModel]] = [c for c in _candidates(member) if _is_model(c)]
     if len(leaves) == 1:
         return leaves[0]
-    return _discriminated(node, member) if leaves else None
+    if leaves and _discriminator(member) is not None:
+        return _discriminated(node, member)
+    return chosen
 
 
 def _members(annotation: Any) -> list[Any]:
@@ -923,10 +964,11 @@ def _member_tags(annotation: Any) -> dict[Any, Any]:
         if typing.get_origin(member) is not Annotated:
             continue
         base, *metas = typing.get_args(member)
-        for meta in metas:
-            tag = getattr(meta, "tag", None)
-            if isinstance(tag, str):
-                tags[tag] = base
+        found = [m.tag for m in metas if isinstance(getattr(m, "tag", None), str)]
+        # Without the `Tag`, but with the rest: a discriminator of its own.
+        rest = [m for m in metas if not isinstance(getattr(m, "tag", None), str)]
+        for tag in found:
+            tags[tag] = Annotated[(base, *rest)] if rest else base
     return tags
 
 
