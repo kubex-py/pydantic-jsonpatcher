@@ -590,46 +590,32 @@ def _restore(
             item_annotation = _item_annotation(annotation, str(j), node)
             _restore(result[i], node[j], item_annotation, changes, documents)
         if len(pairs) < len(node):
-            _check_unpaired(result, node, pairs, annotation, changes, documents)
+            _check_unpaired(node, pairs, annotation, changes, documents)
 
 
 def _check_unpaired(
-    result: Sequence[Any],
     node: list[Any],
     pairs: list[tuple[int, int]],
     annotation: Any,
     changes: list[AppliedOperation] | None,
     documents: bool,
 ) -> None:
-    """Check the class of the pinned JSON items `_pairs` found no item for, as a
-    validator moved and changed them: each has to be one of the items left, of its
-    class. When fewer items are left than JSON items, a validator dropped some (an
-    upsert, a dedupe), and any of the pinned ones can be among them: none is
-    checked."""
-    paired_results = {i for i, _ in pairs}
-    paired_json = {j for _, j in pairs}
-    left = [item for i, item in enumerate(result) if i not in paired_results]
-    unpaired = [j for j in range(len(node)) if j not in paired_json]
-    if len(left) < len(unpaired):
-        return
-    for j in unpaired:
-        json_item = node[j]
-        if not isinstance(json_item, (_ModelJson, _RootJson)):
+    """Check the class of the pinned JSON items `_pairs` found no item for (a
+    validator moved and changed them, or dropped them): each is validated alone as
+    the item declared there, which is what its JSON validates to at its location.
+    Which item of the result it became, if any, doesn't matter."""
+    paired = {j for _, j in pairs}
+    for j, json_item in enumerate(node):
+        if j in paired or not isinstance(json_item, (_ModelJson, _RootJson)):
             continue
-        expected = json_item.pinned
-        if not expected or not (documents or json_item.value):
+        if not json_item.pinned or not (documents or json_item.value):
             continue
-        same = [
-            k
-            for k, item in enumerate(left)
-            if _classes(item, len(expected)) == expected
-        ]
-        if not same:  # raises, unless no model can be declared there
-            _check_classes(
-                left[0], expected, _item_annotation(annotation, str(j), node), changes
-            )
-        else:
-            left.pop(same[0])
+        item_annotation = _item_annotation(annotation, str(j), node)
+        try:
+            item = _adapter(item_annotation).validate_python(_plain(json_item))
+        except ValidationError:
+            continue  # valid only with the rest of the array, if at all
+        _check_classes(item, json_item.pinned, item_annotation, changes)
 
 
 def _pairs(result: Sequence[Any], node: list[Any]) -> list[tuple[int, int]]:

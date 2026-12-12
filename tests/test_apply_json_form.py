@@ -1450,3 +1450,36 @@ def test_a_pinned_model_a_dedupe_replaced_is_not_an_error() -> None:
     document = DedupedById(items=[IdA(id=1), IdB(id=2)])
     result = JsonPatch().add("/items/-", {"kind": "a", "id": 2}).apply(document)
     assert result.items == [IdA(id=1), IdA(id=2)]
+
+
+class DedupedAndSorted(BaseModel):
+    items: list[Union[Item, OtherItem]] = []
+
+    @pydantic.field_validator("items")
+    @classmethod
+    def _dedupe(
+        cls, items: list[Union[Item, OtherItem]]
+    ) -> list[Union[Item, OtherItem]]:
+        by_id = {item.id: item for item in items}
+        return sorted(by_id.values(), key=lambda item: item.id)
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        JsonPatch().replace("/items/0", OtherItem(id=3)),
+        JsonPatch().replace("/items/0", OtherItem(id=3)).add("/items/-", Item(id=2)),
+        JsonPatch()
+        .replace("/items", [])
+        .add("/items/-", OtherItem(id=1))
+        .add("/items/-", OtherItem(id=2))
+        .add("/items/-", OtherItem(id=1)),
+    ],
+    ids=["moved", "moved-beside-a-dropped-one", "all-of-them"],
+)
+def test_a_model_value_keeps_its_class_whatever_a_validator_drops(
+    patch: JsonPatch,
+) -> None:
+    document = DedupedAndSorted(items=[Item(id=1), Item(id=2)])
+    with pytest.raises(JsonPatchValidationError, match="OtherItem"):
+        patch.apply(document)
