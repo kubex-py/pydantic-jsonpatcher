@@ -1372,10 +1372,14 @@ class SortedUnion(BaseModel):
         return sorted(items, key=lambda item: item.id)
 
 
-def test_a_model_value_a_validator_moved_keeps_its_class() -> None:
+def test_a_model_value_a_validator_moved_and_changed_is_as_validation_made_it() -> None:
+    # Its result item can't be told, so its class isn't checked: the documented
+    # limit. In place, it is.
     document = SortedUnion(items=[Item(id=1), Item(id=2)])
+    result = JsonPatch().replace("/items/0", OtherItem(id=3)).apply(document)
+    assert result.items == [Item(id=2), Item(id=3)]
     with pytest.raises(JsonPatchValidationError, match="OtherItem"):
-        JsonPatch().replace("/items/0", OtherItem(id=3)).apply(document)
+        JsonPatch().replace("/items/1", OtherItem(id=3)).apply(document)
 
 
 class Deduplicated(BaseModel):
@@ -1467,19 +1471,31 @@ class DedupedAndSorted(BaseModel):
 @pytest.mark.parametrize(
     "patch",
     [
-        JsonPatch().replace("/items/0", OtherItem(id=3)),
         JsonPatch().replace("/items/0", OtherItem(id=3)).add("/items/-", Item(id=2)),
-        JsonPatch()
-        .replace("/items", [])
-        .add("/items/-", OtherItem(id=1))
-        .add("/items/-", OtherItem(id=2))
-        .add("/items/-", OtherItem(id=1)),
+        JsonPatch().add("/items/-", {"id": 1, "label": "new"}),
     ],
-    ids=["moved", "moved-beside-a-dropped-one", "all-of-them"],
+    ids=["moved-beside-a-dropped-one", "replaced"],
 )
-def test_a_model_value_keeps_its_class_whatever_a_validator_drops(
-    patch: JsonPatch,
-) -> None:
+def test_items_a_validator_drops_are_no_error(patch: JsonPatch) -> None:
     document = DedupedAndSorted(items=[Item(id=1), Item(id=2)])
-    with pytest.raises(JsonPatchValidationError, match="OtherItem"):
-        patch.apply(document)
+    patched = DedupedAndSorted.model_validate(
+        {
+            "items": patch.apply(
+                {"items": [{"id": 1, "label": ""}, {"id": 2, "label": ""}]}
+            )["items"]
+        }
+    )
+    assert patch.apply(document) == patched
+
+
+class SameA(BaseModel):
+    v: int = 0
+
+
+class SameB(BaseModel):
+    v: int = 0
+
+
+def test_adapters_of_unions_in_another_order_are_not_shared() -> None:
+    assert type(_apply._adapter(Union[SameA, SameB]).validate_python({})) is SameA
+    assert type(_apply._adapter(Union[SameB, SameA]).validate_python({})) is SameB

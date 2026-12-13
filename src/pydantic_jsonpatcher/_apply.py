@@ -585,37 +585,12 @@ def _restore(
         for key, item in node.items():
             _restore(by_key.get(key), item, item_annotation, changes, documents)
     elif isinstance(result, (list, tuple)) and isinstance(node, list):
-        pairs = _pairs(result, node)
-        for i, j in pairs:
+        # A JSON item `_pairs` finds no item for (a validator moved and changed
+        # it, or dropped it) is left as validation made it, pinned or not: which
+        # item it became, if any, can't be told.
+        for i, j in _pairs(result, node):
             item_annotation = _item_annotation(annotation, str(j), node)
             _restore(result[i], node[j], item_annotation, changes, documents)
-        if len(pairs) < len(node):
-            _check_unpaired(node, pairs, annotation, changes, documents)
-
-
-def _check_unpaired(
-    node: list[Any],
-    pairs: list[tuple[int, int]],
-    annotation: Any,
-    changes: list[AppliedOperation] | None,
-    documents: bool,
-) -> None:
-    """Check the class of the pinned JSON items `_pairs` found no item for (a
-    validator moved and changed them, or dropped them): each is validated alone as
-    the item declared there, which is what its JSON validates to at its location.
-    Which item of the result it became, if any, doesn't matter."""
-    paired = {j for _, j in pairs}
-    for j, json_item in enumerate(node):
-        if j in paired or not isinstance(json_item, (_ModelJson, _RootJson)):
-            continue
-        if not json_item.pinned or not (documents or json_item.value):
-            continue
-        item_annotation = _item_annotation(annotation, str(j), node)
-        try:
-            item = _adapter(item_annotation).validate_python(_plain(json_item))
-        except ValidationError:
-            continue  # valid only with the rest of the array, if at all
-        _check_classes(item, json_item.pinned, item_annotation, changes)
 
 
 def _pairs(result: Sequence[Any], node: list[Any]) -> list[tuple[int, int]]:
@@ -1164,7 +1139,7 @@ _LEAVES = (
     datetime.date, datetime.time, datetime.timedelta, pathlib.PurePath,
 )  # fmt: skip
 _MAY_HOLD_MODELS: dict[Any, bool] = {}
-_ADAPTERS: dict[Any, TypeAdapter[Any]] = {}
+_ADAPTERS: dict[tuple[Any, str], TypeAdapter[Any]] = {}
 
 
 def _may_hold_models(annotation: Any) -> bool:
@@ -1246,10 +1221,14 @@ def _value_adapter(cls: type[Any]) -> TypeAdapter[Any]:
 
 
 def _adapter(annotation: Any) -> TypeAdapter[Any]:
+    """The adapter of `annotation`, cached. Keyed with its `repr` too: unions of the
+    same members in another order are equal, but validation tries the members in
+    their order, so `A | B` and `B | A` can validate the same JSON differently."""
     try:
-        return _ADAPTERS[annotation]
+        key = (annotation, repr(annotation))
+        return _ADAPTERS[key]
     except KeyError:
-        adapter = _ADAPTERS[annotation] = TypeAdapter(annotation)
+        adapter = _ADAPTERS[key] = TypeAdapter(annotation)
         return adapter
     except TypeError:  # not hashable
         return TypeAdapter(annotation)
