@@ -1131,7 +1131,7 @@ docs = [
 [package.metadata]
 requires-dist = [
     { name = "pydantic", specifier = ">=2.0,<3" },
-    { name = "pydantic-jsonpointer", specifier = ">=0.1.0b1,<0.2" },
+    { name = "pydantic-jsonpointer", specifier = ">=0.1.0b2.dev901,<0.2", index = "https://test.pypi.org/simple/" },
 ]
 
 [package.metadata.requires-dev]
@@ -1150,14 +1150,14 @@ docs = [
 
 [[package]]
 name = "pydantic-jsonpointer"
-version = "0.1.0b1"
-source = { registry = "https://pypi.org/simple" }
+version = "0.1.0b2.dev901"
+source = { registry = "https://test.pypi.org/simple/" }
 dependencies = [
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/dd/6e/693f3e6932720d865d284886af12e4c52b3b50aa63d24ace817c5a880e20/pydantic_jsonpointer-0.1.0b1.tar.gz", hash = "sha256:28e2923a72a3124c5cf0a5198263027dcbe6d672757530d7ca9cbd97ddb1946b", size = 2996012, upload-time = "2026-11-29T11:17:18.937Z" }
+sdist = { url = "https://test-files.pythonhosted.org/packages/18/f5/6889b5989c036a6dc89274d2b22a59cf426360e07228b90403a0cf646321/pydantic_jsonpointer-0.1.0b2.dev901.tar.gz", hash = "sha256:611e31e2c7020d223f36d2a1842fde6ddcec16bc7aebe5c585b3561a2e6d0823", size = 2998364, upload-time = "2026-12-16T20:20:31.551Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7f/d7/50dbcfbc79b293e5bb5546241ad2bc6e66de1d60045069b2c25a8869c8c2/pydantic_jsonpointer-0.1.0b1-py3-none-any.whl", hash = "sha256:53a7ccf6dbd7066678c56dc1ba6c3955c49dd18309ea7aa1ea943d94a4274e48", size = 29593, upload-time = "2026-11-29T11:17:16.897Z" },
+    { url = "https://test-files.pythonhosted.org/packages/1b/63/bd6d5430b82ab2040924145b8bd9e182911d0eca7aac9fc57a10f7c82dae/pydantic_jsonpointer-0.1.0b2.dev901-py3-none-any.whl", hash = "sha256:861501f280cc6b5c9376ac8a1e8f65131e4b1088b05ed2c802b88270125c3e21", size = 30223, upload-time = "2026-12-16T20:20:29.892Z" },
 ]
 
 [[package]]

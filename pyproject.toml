@@ -14,7 +14,7 @@ maintainers = [
 dependencies = [
     "pydantic>=2.0,<3",
     # Pre-1.0 minor releases may break; widen to >=1,<2 after pointer 1.0 (PATCH-7).
-    "pydantic-jsonpointer>=0.1.0b1,<0.2",
+    "pydantic-jsonpointer>=0.1.0b2.dev901,<0.2",
 ]
 classifiers = [
   "Development Status :: 4 - Beta",
@@ -66,6 +66,16 @@ docs = [
     "mkdocstrings[python]>=0.26",
     "pymdown-extensions>=10.11",
 ]
+
+# TODO: drop with the 0.1.0b2 release of pydantic-jsonpointer (kubex-py/pydantic-jsonpointer#16),
+# and raise the floor above to >=0.1.0b2.
+[tool.uv.sources]
+pydantic-jsonpointer = { index = "testpypi" }
+
+[[tool.uv.index]]
+name = "testpypi"
+url = "https://test.pypi.org/simple/"
+explicit = true
 
 [tool.ruff.lint]
 extend-select = ["I"]

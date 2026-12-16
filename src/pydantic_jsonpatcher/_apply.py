@@ -45,6 +45,8 @@ from pydantic_jsonpointer import (
     ImmutableTargetError,
     JsonPointer,
     PointerError,
+    is_field_frozen,
+    is_model_class_frozen,
     resolve,
 )
 
@@ -679,9 +681,10 @@ def _check_writable(
     validation doesn't read as one (a `serialization_alias` alone). A member the
     model has no field for can be removed (`removing`): validation would drop it.
 
-    The rule of pydantic-jsonpointer's `is_step_frozen`: a frozen model, or a field
-    with `Field(frozen=True)`, freezes everything below it. Replacing it as a whole,
-    from a binding that isn't frozen, is allowed, as an assignment would be. `move`
+    What is frozen is decided by pydantic-jsonpointer's `is_model_class_frozen` and
+    `is_field_frozen`, the rule of its `is_step_frozen`. A frozen binding freezes
+    everything below it. Replacing it as a whole, from a binding that isn't frozen,
+    is allowed, as an assignment would be. `move`
     changes its source too; `copy` and `test` only read theirs.
     """
     if _is_frozen(doc, model_type, pointer.tokens, removing):
@@ -720,13 +723,12 @@ def _step(
     while i < len(classes):
         cls = classes[i]
         if issubclass(cls, RootModel):
-            root = cls.model_fields["root"]
-            if cls.model_config.get("frozen") or root.frozen:
+            if is_model_class_frozen(cls):
                 return True, None
-            annotation = _field_annotation(root)
+            annotation = _field_annotation(cls.model_fields["root"])
             i += 1
             continue
-        frozen_model = bool(cls.model_config.get("frozen"))
+        frozen_model = is_model_class_frozen(cls)
         name = _ALIASES.to_attr(cls, token) or ""
         field = cls.model_fields.get(name)
         if field is None and removing:
@@ -737,7 +739,7 @@ def _step(
                 classes[i:] = _chain_of(node, other)
                 _set_classes(node, tuple(classes))
                 continue
-        if frozen_model or (field is not None and field.frozen):
+        if is_field_frozen(cls, name):
             return True, None
         if field is None and cls.model_config.get("extra") != "allow":
             # Validation would ignore it, or reject it without the operation.
@@ -1021,8 +1023,10 @@ def _root_annotation(cls: type[BaseModel]) -> Any:
 
 
 def _has_frozen(cls: type[BaseModel]) -> bool:
-    fields = cls.model_fields.values()
-    return bool(cls.model_config.get("frozen")) or any(f.frozen for f in fields)
+    """Whether `cls`, or any of its fields, is frozen."""
+    return is_model_class_frozen(cls) or any(
+        is_field_frozen(cls, name) for name in cls.model_fields
+    )
 
 
 # --- Annotations ------------------------------------------------------------------
