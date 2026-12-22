@@ -18,7 +18,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_jsonpointer import PointerNotFoundError
+from pydantic_jsonpointer import InvalidTokenError, PointerNotFoundError
 
 from pydantic_jsonpatcher import (
     JsonPatch,
@@ -668,6 +668,21 @@ def test_frozen_model_is_rejected() -> None:
     assert JsonPatch().replace("", {"labels": {}}).apply(doc) == Frozen()
     result = JsonPatch().replace("/f", {"labels": {}}).apply({"f": doc})
     assert result == {"f": {"labels": {}}}
+
+
+def test_array_index_follows_the_pointer_rules_in_the_checks() -> None:
+    # "\u0661" is an Arabic-Indic one: a decimal digit, but no array index in a
+    # JSON Pointer. The frozen check walks as `resolve` does, so the operation fails
+    # on the token, not on the frozen item it would be read as.
+    class Item(BaseModel):
+        x: int = Field(default=0, frozen=True)
+
+    class Items(BaseModel):
+        items: list[Item] = []
+
+    with pytest.raises(JsonPatchError) as exc_info:
+        JsonPatch().replace("/items/\u0661/x", 1).apply(Items(items=[Item(), Item()]))
+    assert isinstance(exc_info.value.__cause__, InvalidTokenError)
 
 
 def test_value_of_a_frozen_field_can_be_copied() -> None:

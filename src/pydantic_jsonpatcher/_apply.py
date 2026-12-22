@@ -45,6 +45,7 @@ from pydantic_jsonpointer import (
     ImmutableTargetError,
     JsonPointer,
     PointerError,
+    adapter_for,
     is_field_frozen,
     is_model_class_frozen,
     resolve,
@@ -320,16 +321,19 @@ def _json_equal(a: Any, b: Any) -> bool:
 
 def _old_value(doc: Any, op: JsonPatchOperation) -> Any:
     """The value at the path of `op` before it, as `AppliedOperation` reports it."""
-    tokens = op.path.tokens
+    path = op.path
     if isinstance(op, (JsonPatchRemove, JsonPatchReplace, JsonPatchTest)) or (
-        isinstance(op, JsonPatchMove) and op.from_.tokens == tokens
+        isinstance(op, JsonPatchMove) and op.from_.tokens == path.tokens
     ):
-        return _plain(_at(doc, tokens))  # `_MISSING` if the operation fails
-    if not tokens:
+        return _plain(_at(doc, path))  # `_MISSING` if the operation fails
+    if not path.tokens:
         return _plain(doc)
-    parent = _at(doc, tokens[:-1])
-    if isinstance(parent, dict):
-        return _plain(parent.get(tokens[-1], ABSENT))
+    try:
+        target = resolve(doc, path)
+    except PointerError:
+        return ABSENT  # the operation fails
+    if isinstance(target.parent, dict):
+        return _plain(target.try_get(ABSENT))
     return ABSENT  # inserted into an array, or the operation fails
 
 
@@ -337,22 +341,20 @@ def _new_value(doc: Any, op: JsonPatchOperation) -> Any:
     """The value at the path of `op`, which succeeded, after it."""
     if isinstance(op, JsonPatchRemove):
         return ABSENT
-    tokens = op.path.tokens
-    if not tokens:
+    if not op.path.tokens:
         return _plain(doc)
-    parent = _at(doc, tokens[:-1])
-    if isinstance(parent, list) and tokens[-1] == "-":
-        return _plain(parent[-1])
-    return _plain(_child(parent, tokens[-1]))
+    target = resolve(doc, op.path)
+    if isinstance(target.parent, list) and target.key == "-":
+        return _plain(target.parent[-1])
+    return _plain(target.get())
 
 
-def _at(doc: Any, tokens: tuple[str, ...]) -> Any:
-    node = doc
-    for token in tokens:
-        node = _child(node, token)
-        if node is _MISSING:
-            break
-    return node
+def _at(doc: Any, pointer: JsonPointer) -> Any:
+    """The value at `pointer` in the JSON `doc`, or `_MISSING`."""
+    try:
+        return resolve(doc, pointer).get()
+    except PointerError:
+        return _MISSING
 
 
 def _plain(value: Any) -> Any:
@@ -533,18 +535,23 @@ def _forget_classes(node: Any, keep_values: bool = False) -> Any:
 _MISSING: Any = object()
 
 
+def _key(node: Any, token: str) -> int | str | None:
+    """The key `token` names in the JSON `node`, by pydantic-jsonpointer's rules
+    (an array index is ASCII digits without a leading zero, or `-`), or `None`."""
+    try:
+        return adapter_for(node).resolve_token(node, token)
+    except PointerError:  # not a container, or not an index
+        return None
+
+
 def _child(node: Any, token: str) -> Any:
-    """The member or item `token` of JSON, or `_MISSING`: a step of `resolve`."""
-    if isinstance(node, dict):
-        return node.get(token, _MISSING)
-    if (
-        isinstance(node, list)
-        and token.isdecimal()
-        and (token == "0" or token[0] != "0")
-    ):
-        index = int(token)
-        return node[index] if index < len(node) else _MISSING
-    return _MISSING
+    """The member or item `token` of JSON, or `_MISSING`: a step of `resolve`, for
+    the walks that do more at each step than it does."""
+    try:
+        adapter = adapter_for(node)
+        return adapter.get(node, adapter.resolve_token(node, token))
+    except PointerError:  # not a container, no such key, or `-`
+        return _MISSING
 
 
 def _restore(
@@ -1130,8 +1137,9 @@ def _item_annotation(annotation: Any, token: str, node: Any) -> Any:
     if origin is tuple and args:
         if args[-1] is ...:
             return args[0]
-        if token.isdecimal() and int(token) < len(args):
-            return args[int(token)]
+        index = _key(node, token)
+        if isinstance(index, int) and index < len(args):
+            return args[index]
         return Any
     if origin is dict and len(args) == 2:
         return args[1]
