@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `str()` and f-strings of an `Operation` give its value (`add`) on every Python version.
+- Requires pydantic-jsonpointer 0.1.0b2 or later (its frozen helpers and `walk`).
 
 ### Removed
 

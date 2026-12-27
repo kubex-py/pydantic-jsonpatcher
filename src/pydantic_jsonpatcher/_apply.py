@@ -24,7 +24,7 @@ import pathlib
 import types
 import typing
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from enum import Enum
 from typing import Annotated, Any, Literal, assert_never
 
@@ -49,6 +49,7 @@ from pydantic_jsonpointer import (
     is_field_frozen,
     is_model_class_frozen,
     resolve,
+    walk,
 )
 
 from .changes import ABSENT, AppliedOperation
@@ -501,17 +502,13 @@ def _by_json_key(value: dict[Any, Any]) -> dict[Any, Any]:
 def _mark_set(doc: Any, pointer: JsonPointer) -> None:
     """Mark the fields along a location an operation writes, at any depth, as set,
     and unpin the models around them: validation decides their class."""
-    node = doc
-    for token in pointer.tokens:
+    for token, node in _steps(doc, pointer):
         if isinstance(node, _ModelJson):
             node.unset.discard(token)
         if isinstance(node, (_ModelJson, _RootJson)):
             # Its `classes` stay for later operations: the JSON can be
             # incomplete between them.
             node.pinned = ()
-        node = _child(node, token)
-        if node is _MISSING:
-            break  # the operation fails, or adds it
 
 
 def _forget_classes(node: Any, keep_values: bool = False) -> Any:
@@ -544,14 +541,18 @@ def _key(node: Any, token: str) -> int | str | None:
         return None
 
 
-def _child(node: Any, token: str) -> Any:
-    """The member or item `token` of JSON, or `_MISSING`: a step of `resolve`, for
-    the walks that do more at each step than it does."""
-    try:
-        adapter = adapter_for(node)
-        return adapter.get(node, adapter.resolve_token(node, token))
-    except PointerError:  # not a container, no such key, or `-`
-        return _MISSING
+def _steps(doc: Any, pointer: JsonPointer) -> Iterator[tuple[str, Any]]:
+    """Each token of `pointer` with the JSON it applies to, by pydantic-jsonpointer's
+    `walk`, up to the first that fails: the operation reports that. `walk` is lazy,
+    so what a caller changes at a step is seen by the rest of the walk."""
+    steps = walk(doc, pointer)
+    next(steps)  # the root
+    for token in pointer.tokens:
+        try:
+            step = next(steps)
+        except PointerError:  # the JSON before it is missing, or no container
+            return
+        yield token, step.parent
 
 
 def _restore(
@@ -694,24 +695,21 @@ def _check_writable(
     is allowed, as an assignment would be. `move`
     changes its source too; `copy` and `test` only read theirs.
     """
-    if _is_frozen(doc, model_type, pointer.tokens, removing):
+    if _is_frozen(doc, model_type, pointer, removing):
         msg = f"{pointer!s} is under a frozen binding"
         raise ImmutableTargetError(msg)
 
 
 def _is_frozen(
-    node: Any, annotation: Any, tokens: tuple[str, ...], removing: bool = False
+    doc: Any, annotation: Any, pointer: JsonPointer, removing: bool = False
 ) -> bool:
-    """Walk the JSON and the types together, with the class of each model."""
-    for i, token in enumerate(tokens):
-        last = i == len(tokens) - 1
-        frozen, annotation = _step(node, annotation, token, removing and last)
+    """Walk the JSON and the types together, with the class of each model. Where
+    the path doesn't go on, the operation fails on its own."""
+    last = len(pointer.tokens)
+    for i, (token, node) in enumerate(_steps(doc, pointer), 1):
+        frozen, annotation = _step(node, annotation, token, removing and i == last)
         if frozen:
             return True
-        if i < len(tokens) - 1:
-            node = _child(node, token)
-            if node is _MISSING:
-                return False  # the operation fails on its own
     return False
 
 
@@ -799,14 +797,13 @@ def _follow_discriminators(
         return
     pointers = [op.path, op.from_] if isinstance(op, JsonPatchMove) else [op.path]
     for pointer in pointers:
-        node, annotation = doc, model_type
-        for token in pointer.tokens:
+        annotation: Any = model_type
+        for token, node in _steps(doc, pointer):
             try:
                 _, annotation = _step(node, annotation, token, switch=False)
             except Exception:  # noqa: BLE001  # its checks ran before the operation
                 break
-            node = _child(node, token)
-            if node is _MISSING or annotation is None:
+            if annotation is None:
                 break
 
 
