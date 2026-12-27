@@ -5,10 +5,10 @@
 [Get Started](getting-started/installation.md){ .md-button .md-button--primary }
 [GitHub](https://github.com/kubex-py/pydantic-jsonpatcher){ .md-button }
 
-!!! note "Beta, models only"
+!!! note "Beta"
 
-    pydantic-jsonpatcher builds, validates, parses and serializes patch documents. It
-    doesn't apply a patch to a document yet.
+    pydantic-jsonpatcher builds, validates, parses and serializes patch documents, and
+    applies them to dicts, lists and Pydantic models.
 
 ---
 
@@ -50,5 +50,5 @@ print(move.from_.tokens)  # ('a',)
 ## Next steps
 
 - [Installation](getting-started/installation.md)
-- [Quickstart](getting-started/quickstart.md): building, serializing, parsing and validating patches
+- [Quickstart](getting-started/quickstart.md): building, serializing, parsing, validating and applying patches
 - [API reference](reference/index.md)

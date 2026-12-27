@@ -1131,7 +1131,7 @@ docs = [
 [package.metadata]
 requires-dist = [
     { name = "pydantic", specifier = ">=2.0,<3" },
-    { name = "pydantic-jsonpointer", specifier = ">=0.1.0b1,<0.2" },
+    { name = "pydantic-jsonpointer", git = "https://github.com/kubex-py/pydantic-jsonpointer?rev=188ec921e69c54b93db24acbb1593d5a5208cb9d" },
 ]
 
 [package.metadata.requires-dev]
@@ -1150,14 +1150,10 @@ docs = [
 
 [[package]]
 name = "pydantic-jsonpointer"
-version = "0.1.0b1"
-source = { registry = "https://pypi.org/simple" }
+version = "0.1.0b2"
+source = { git = "https://github.com/kubex-py/pydantic-jsonpointer?rev=188ec921e69c54b93db24acbb1593d5a5208cb9d#188ec921e69c54b93db24acbb1593d5a5208cb9d" }
 dependencies = [
     { name = "pydantic" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/dd/6e/693f3e6932720d865d284886af12e4c52b3b50aa63d24ace817c5a880e20/pydantic_jsonpointer-0.1.0b1.tar.gz", hash = "sha256:28e2923a72a3124c5cf0a5198263027dcbe6d672757530d7ca9cbd97ddb1946b", size = 2996012, upload-time = "2026-11-29T11:17:18.937Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/7f/d7/50dbcfbc79b293e5bb5546241ad2bc6e66de1d60045069b2c25a8869c8c2/pydantic_jsonpointer-0.1.0b1-py3-none-any.whl", hash = "sha256:53a7ccf6dbd7066678c56dc1ba6c3955c49dd18309ea7aa1ea943d94a4274e48", size = 29593, upload-time = "2026-11-29T11:17:16.897Z" },
 ]
 
 [[package]]
